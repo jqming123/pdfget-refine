@@ -21,6 +21,7 @@ from .config import (
     NCBI_API_KEY,
     NCBI_EMAIL,
     SOURCES,
+    PMCDownloadSource,
     get_cache_dir,
 )
 from .doi_converter import DOIConverter
@@ -45,6 +46,8 @@ class PaperFetcher(NCBIBaseModule):
         email: str = "",
         api_key: str = "",
         use_aws: bool = False,
+        *,
+        pmc_source: PMCDownloadSource = "auto",
     ):
         """
         初始化获取器
@@ -56,6 +59,8 @@ class PaperFetcher(NCBIBaseModule):
             sources: 支持的数据源列表
             email: NCBI邮箱
             api_key: NCBI API密钥
+            use_aws: 旧参数；为 True 时只使用 S3（除非指定 pmc_source）
+            pmc_source: 仅用于按 PMCID 下载，不改变搜索来源
         """
         # 使用配置中的默认值或传入的参数
         email = email or NCBI_EMAIL
@@ -86,10 +91,11 @@ class PaperFetcher(NCBIBaseModule):
         self.doi_converter = DOIConverter(
             self.session, email=self.email, api_key=self.api_key
         )
-        self.use_aws = use_aws
         self.pdf_downloader = PDFDownloader(
-            str(self.output_dir), self.session, use_aws=self.use_aws
+            str(self.output_dir), self.session, use_aws, pmc_source=pmc_source
         )
+        self.pmc_source = self.pdf_downloader.pmc_source
+        self.use_aws = self.pdf_downloader.use_aws
         self.abstract_supplementor = AbstractSupplementor(timeout=5, delay=0.2)
 
     def _get_cache_key(self, query: str, source: str) -> str:

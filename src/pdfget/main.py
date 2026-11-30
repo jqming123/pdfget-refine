@@ -55,13 +55,11 @@ def build_parser() -> argparse.ArgumentParser:
   # 下载多个标识符（逗号分隔）
     pdfget -m "PMC123456,38238491,10.1038/xxx,2301.12345" -t 3
 
-  # 使用 AWS S3 访问 PMC OA
-        pdfget -s "cancer AND pubmed pmc[sb]" -l 20 -d -aws
-        
-    临时说明:
-        由于 PMC 在 2026-04-13 调整了云端分发，pdfget 在处理 OA 遗留文件时会临时在路径中插入 `deprecated/` 前缀以便继续访问这些文件；
-        注意该临时方法将在 2026 年 8 月移除（届时遗留目录将被删除），请尽快更新您的工作流以使用新的 S3 前缀或通过 eSearch→S3 管道检索。
-                """,
+  # 按 PMCID 下载（默认先用 PMC Cloud Service S3，再尝试 Europe PMC）
+    pdfget -m PMC10079098 -d
+    pdfget -m PMC10079098 -d -aws
+    pdfget -m PMC10079098 -d --europe-pmc
+        """,
 
     )
 
@@ -83,11 +81,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-d", action="store_true", help="下载 PDF")
     parser.add_argument("-t", type=int, default=3, help="并发线程数（默认 3）")
     parser.add_argument("-v", action="store_true", help="详细输出")
-    parser.add_argument(
+    pmc_download_source = parser.add_mutually_exclusive_group()
+    pmc_download_source.add_argument(
         "-aws",
-        action="store_true",
-        help="通过 AWS S3 访问 PMC OA（无需账号）",
+        dest="pmc_source",
+        action="store_const",
+        const="aws",
+        help="PMCID PDF 只从 AWS S3 下载（不回退）",
     )
+    pmc_download_source.add_argument(
+        "--europe-pmc",
+        dest="pmc_source",
+        action="store_const",
+        const="europe_pmc",
+        help="PMCID PDF 只从 Europe PMC 下载（不回退，不改变 -S 搜索来源）",
+    )
+    parser.set_defaults(pmc_source="auto")
     parser.add_argument(
         "-S",
         choices=["pubmed", "europe_pmc", "arxiv", "both", "all"],
@@ -311,7 +320,7 @@ def main() -> None:
     fetcher = PaperFetcher(
         output_dir=args.o,
         default_source=args.S,
-        use_aws=args.aws,
+        pmc_source=args.pmc_source,
     )
 
     logger.info("PDF 下载器启动")

@@ -7,6 +7,10 @@
 
 ## [Unreleased]
 
+### Changed
+- PMCID 下载默认使用 PMC Cloud Service（S3），失败时直接回退 Europe PMC。已停用的 PMC OA Web Service 不再进入下载链。
+- `-aws` 现在只使用 S3；新增 `--europe-pmc` 只使用 Europe PMC。两者互斥，均不回退。现有脚本如需自动回退，请移除 `-aws`。
+
 ## [1.0.0] - 2026-06-02
 
 ### Fork

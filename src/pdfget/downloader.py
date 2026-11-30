@@ -5,12 +5,12 @@ PDF 下载模块
 """
 
 import re
-import shutil
 from pathlib import Path
 from typing import Any
 
 import requests
 
+from .config import PMCDownloadSource
 from .logger import get_logger
 from .paper_schema import normalize_paper_record
 from .retry import retry_with_backoff
@@ -19,32 +19,41 @@ from .retry import retry_with_backoff
 class PDFDownloader:
     """PDF 下载器"""
 
-    def __init__(self, output_dir: str, session: requests.Session, use_aws: bool = False):
+    def __init__(
+        self,
+        output_dir: str,
+        session: requests.Session,
+        use_aws: bool = False,
+        *,
+        pmc_source: PMCDownloadSource = "auto",
+    ):
         """
         初始化 PDF 下载器
 
         Args:
             output_dir: PDF 输出目录
             session: requests.Session 实例
+            use_aws: 旧参数；为 True 时只使用 S3（除非指定 pmc_source）
+            pmc_source: PMCID 下载源；auto 先试 S3，失败后再试 Europe PMC
         """
         self.logger = get_logger(__name__)
         self.output_dir = Path(output_dir)
         self.session = session
-        self.use_aws = use_aws
+        if pmc_source not in ("auto", "aws", "europe_pmc"):
+            raise ValueError(f"无效的 PMCID 下载源: {pmc_source}")
+        self.pmc_source: PMCDownloadSource = (
+            "aws" if use_aws and pmc_source == "auto" else pmc_source
+        )
+        self.use_aws = self.pmc_source == "aws"
 
         # 确保输出目录存在
         self.output_dir.mkdir(parents=True, exist_ok=True)
-
-        # PMC OA Service 实例
-        from .pmc_oa_service import PMCOAService
-
-        self.pmc_oa_service = PMCOAService(str(self.output_dir), session)
 
         from .pmc_oa_aws import PMCOAAWSService
 
         self.pmc_oa_aws = PMCOAAWSService(str(self.output_dir), session)
 
-        # PDF 下载源（Europe PMC是最可靠的开放获取源）
+        # Europe PMC 独立下载源，也作为自动模式的回退。
         self.pdf_sources = [
             "https://europepmc.org/articles/{pmcid}?pdf=render",
         ]
@@ -153,52 +162,13 @@ class PDFDownloader:
         except Exception as e:
             return {"success": False, "error": f"未知错误: {str(e)}"}
 
-    def _find_extracted_pdf_for_pmcid(self, pmcid: str) -> Path | None:
-        """
-        根据 tar.gz 包内 nxml 同名规则定位已提取的 PDF 文件路径
-
-        Args:
-            pmcid: 标准化 PMCID（以 PMC 开头）
-
-        Returns:
-            匹配到的 PDF 路径，未找到返回 None
-        """
-        import tarfile
-
-        tgz_path = self.output_dir / f"{pmcid}.tar.gz"
-        if not tgz_path.exists():
-            return None
-
-        try:
-            with tarfile.open(tgz_path, "r:gz") as tar:
-                for member in tar.getmembers():
-                    if not member.isfile() or not member.name.lower().endswith(".nxml"):
-                        continue
-
-                    pdf_name = str(Path(member.name).with_suffix(".pdf"))
-                    try:
-                        pdf_member = tar.getmember(pdf_name)
-                    except KeyError:
-                        continue
-
-                    if not pdf_member.isfile():
-                        continue
-
-                    candidate = self.output_dir / pdf_member.name
-                    if candidate.exists():
-                        return candidate
-
-        except (tarfile.TarError, OSError) as e:
-            self.logger.debug(f"读取 tar.gz 定位提取 PDF 失败: {e}")
-
-        return None
-
     def download_pdf(self, pmcid: str, doi: str) -> dict[str, Any]:
         """
         下载 PDF 文件
 
         尝试多个源，按优先级返回第一个成功的结果
-        首先尝试 PMC OA Service，然后尝试其他源
+        默认先尝试 PMC Cloud Service (S3)，失败后回退到 Europe PMC；
+        指定源时不回退。
 
         Args:
             pmcid: PMCID
@@ -216,7 +186,7 @@ class PDFDownloader:
         pdf_name = self._get_safe_filename(pmcid, doi) if doi else f"{pmcid}.pdf"
         pdf_path = self.output_dir / pdf_name
 
-        if self.use_aws:
+        if self.pmc_source != "europe_pmc":
             self.logger.info("尝试 PMC OA AWS (S3)")
             aws_result = self.pmc_oa_aws.download_pdf(pmcid, pdf_path)
             if aws_result.get("success"):
@@ -229,34 +199,12 @@ class PDFDownloader:
                     "source_url": aws_result.get("source_url", ""),
                     "version": aws_result.get("version", ""),
                 }
-            self.logger.info("PMC OA AWS 失败，尝试其他源")
+            if self.pmc_source == "aws":
+                error = f"PMC OA AWS 下载失败: {aws_result.get('error', '未知错误')}"
+                self.logger.error(error)
+                return {"success": False, "error": error}
+            self.logger.info("PMC OA AWS 失败，回退到 Europe PMC")
 
-        # 首先尝试 PMC OA Service（最可靠）
-        self.logger.info("尝试 PMC OA Service")
-        if self.pmc_oa_service.process_pmcid(pmcid, doi):
-            # 检查是否成功下载了PDF文件
-            # 如果直接PDF不存在，检查是否有从tar.gz提取的PDF
-            if not pdf_path.exists():
-                extracted_pdf = self._find_extracted_pdf_for_pmcid(pmcid)
-                if extracted_pdf is not None:
-                    new_path = self.output_dir / pdf_name
-                    if extracted_pdf != new_path:
-                        extracted_pdf.rename(new_path)
-                    pdf_path = new_path
-
-            if pdf_path.exists():
-                self._cleanup_pmc_download_artifacts(pmcid, pdf_path)
-                self.logger.info(f"PDF 下载成功（PMC OA Service）: {pdf_path}")
-                return {
-                    "success": True,
-                    "path": str(pdf_path),
-                    "source": "PMC OA Service",
-                    "content_length": pdf_path.stat().st_size,
-                }
-            else:
-                self.logger.warning("PMC OA Service 处理成功但未找到PDF文件")
-        else:
-            self.logger.info("PMC OA Service 失败，尝试其他源")
 
         # 尝试其他下载源
         for i, url_template in enumerate(self.pdf_sources):
@@ -272,36 +220,12 @@ class PDFDownloader:
                 self.logger.debug(f"源 {i + 1} 失败: {result.get('error', '未知错误')}")
 
         # 所有源都失败
-        error_msg = f"所有 {len(self.pdf_sources)} 个 PDF 源都失败"
+        if self.pmc_source == "europe_pmc":
+            error_msg = "Europe PMC 下载失败"
+        else:
+            error_msg = f"所有 {1 + len(self.pdf_sources)} 个 PDF 源都失败"
         self.logger.error(error_msg)
         return {"success": False, "error": error_msg}
-
-    def _cleanup_pmc_download_artifacts(self, pmcid: str, keep_pdf: Path) -> None:
-        """Keep only the final PDF for this PMCID and remove transient artifacts."""
-        # 删除中间 tar.gz 文件
-        tar_path = self.output_dir / f"{pmcid}.tar.gz"
-        if tar_path.exists():
-            try:
-                tar_path.unlink()
-            except OSError as exc:
-                self.logger.debug(f"删除中间文件失败 {tar_path}: {exc}")
-
-        # 删除解压遗留目录（例如 PMC123456/main.pdf）
-        for candidate in self.output_dir.glob(f"{pmcid}*"):
-            if candidate.is_dir():
-                try:
-                    shutil.rmtree(candidate)
-                except OSError as exc:
-                    self.logger.debug(f"删除遗留目录失败 {candidate}: {exc}")
-
-        # 同一个 PMCID 可能留下多个命名版本，保留最终文件，其余删除
-        for candidate_pdf in self.output_dir.glob(f"{pmcid}*.pdf"):
-            if candidate_pdf.resolve() == keep_pdf.resolve():
-                continue
-            try:
-                candidate_pdf.unlink()
-            except OSError as exc:
-                self.logger.debug(f"删除冗余 PDF 失败 {candidate_pdf}: {exc}")
 
     def check_pdf_exists(self, pmcid: str, doi: str) -> bool:
         """

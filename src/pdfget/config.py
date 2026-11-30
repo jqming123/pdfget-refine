@@ -1,6 +1,9 @@
 """PDF下载器配置"""
 
 from pathlib import Path
+from typing import Literal
+
+PMCDownloadSource = Literal["auto", "aws", "europe_pmc"]
 
 
 def get_cache_dir() -> Path:

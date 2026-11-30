@@ -230,10 +230,13 @@ pdfget -s "cancer" -S both -l 50
 pdfget -m data.csv -d -t 5
 ```
 
-**`-aws`** - 使用 AWS S3 访问 PMC OA（无需账号）
-```bash
-pdfget -s "cancer AND pubmed pmc[sb]" -l 20 -d -aws
-```
+**PMCID PDF 下载源**（与 `-S` 搜索来源独立）：
+
+- 不传以下任一选项：先尝试 AWS S3，失败后回退到 Europe PMC。
+- `-aws`：只从 AWS S3 下载，无需账号；失败不回退。
+- `--europe-pmc`：只从 Europe PMC 下载；失败不回退。
+
+两种显式选项互斥。已有脚本如果需要自动回退，请去掉 `-aws`。
 
 **`--delay SECONDS`** - 下载延迟时间（秒，默认1.0）
 ```bash
@@ -299,16 +302,9 @@ pdfget -s "machine learning" -l 500 -e your-email@example.com -k your-api-key
 - 虽不是必需，但建议配置以获得更好的搜索性能
 
 **下载功能说明**：
-- PDF 下载不需要 API 密钥（使用公开的 PMC OA Service）
-- 下载通过以下公开服务进行：
-  - PMC Open Access Web Service
-  - PMC OA AWS S3（`-aws` 选项）
-  - Europe PMC 直接下载链接
-- 只有 PubMed 搜索和 PMCID 获取需要使用 NCBI E-utilities API
-
-**临时 PMC OA 访问说明**：
-由于 PMC 在 2026-04-13 调整了云端分发结构，部分旧的 OA 文件被移动到 `deprecated/` 目录下。`pdfget` 当前对这些遗留路径使用临时兼容逻辑（在 OA 路径中插入 `deprecated/` 前缀）以维持下载功能；
-此临时方法将在 2026 年 8 月移除（届时遗留目录将被删除），建议用户尽快更新工作流以使用新的 S3 结构或使用 eSearch→S3 管道检索并下载所需文件。
+- 按 PMCID 下载时，默认先使用 [PMC Cloud Service 的公开 S3 桶](https://pmc.ncbi.nlm.nih.gov/tools/pmcaws/)，失败后回退到 Europe PMC，不需要下载 API 密钥。用 `-aws` 或 `--europe-pmc` 可锁定来源。
+- [旧 PMC OA Web Service](https://pmc.ncbi.nlm.nih.gov/tools/oa-service/)已停用，不再作为下载源。
+- NCBI E-utilities 的认证配置不影响 S3 或 Europe PMC 的 PDF 下载。
 
 **Europe PMC 说明**：
 - Europe PMC 搜索不需要 API 密钥或邮箱

@@ -58,7 +58,7 @@ twine upload dist/*
 ### 核心模块结构
 - **PaperFetcher** (`fetcher.py`) - 核心协调器，整合所有功能，包括 CSV PMCID 下载
 - **PaperSearcher** (`searcher.py`) - 文献搜索，支持 PubMed 和 Europe PMC，支持高级过滤语法
-- **PDFDownloader** (`downloader.py`) - PDF 下载，从 PMC OA Service 下载
+- **PDFDownloader** (`downloader.py`) - PDF 下载，默认先从 PMC Cloud Service（S3）下载，失败时回退 Europe PMC；`-aws` 或 `--europe-pmc` 可锁定 PMCID 下载源
 - **PMCIDRetriever** (`pmcid.py`) - 批量 PMCID 获取，使用 ESummary API 优化
 - **UnifiedDownloadManager** (`manager.py`) - 并发下载管理器，支持 PMCID 优先的并发下载
 - **Counter** (`counter.py`) - PMCID 统计分析，显示 PMC 比例
@@ -101,6 +101,6 @@ twine upload dist/*
 4. 统计流程：搜索结果 → PMCID 批量查询 → 统计分析
 
 ### 重要功能说明
-- **PMC 过滤优化**：使用 `pubmed pmc[sb]` 确保所有结果都有 PMCID，100% 可下载
+- **PMC 过滤优化**：使用 `pubmed pmc[sb]` 筛选有 PMCID 的结果，但不保证每篇都提供可下载的 PDF
 - **CSV 批量下载**：支持从 CSV 文件读取 PMCID 列表，自动处理格式
 - **并发下载管理**：PMCID 优先的并发策略，自动处理标识符映射
