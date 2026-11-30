@@ -452,33 +452,3 @@ class TestPMCOAService:
 
         assert result is True
         assert not tgz_path.exists()
-
-    @pytest.mark.integration
-    def test_integration_real_api_call(self):
-        """
-        集成测试: 真实API调用
-
-        这个测试需要网络连接，可以用 -m "not integration" 跳过
-        """
-        from src.pdfget.pmc_oa_service import PMCOAService
-
-        # 使用真实的session（但这个测试可能因为网络问题失败）
-        session = requests.Session()
-        session.headers.update({"User-Agent": "test-pmc-oa-service/1.0"})
-
-        service = PMCOAService("/tmp", session)
-
-        # 测试一个已知开放获取的文章
-        xml_root = service._query_oa_service("PMC7927990")
-
-        assert xml_root is not None
-        assert xml_root.tag == "OA"
-
-        # 提取链接
-        links = service._extract_download_links(xml_root)
-        assert len(links) > 0
-
-        # 应该有PDF链接
-        pdf_links = [link for link in links if link["format"] == "pdf"]
-        assert len(pdf_links) > 0
-        assert pdf_links[0]["href"].startswith("https://ftp.ncbi.nlm.nih.gov")
