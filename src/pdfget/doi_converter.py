@@ -80,6 +80,7 @@ class DOIConverter(NCBIBaseModule):
             self.logger.warning(f"无效的DOI格式: {doi}")
             return None
 
+        doi = doi.strip()
         # 检查缓存
         if doi in self._cache:
             cached_result = self._cache[doi]
@@ -170,9 +171,15 @@ class DOIConverter(NCBIBaseModule):
                 return None
 
             # 遍历结果，寻找匹配的DOI
+            expected_doi = doi.strip().casefold()
             for result in results:
-                result_doi = result.get("doi", "")
-                if result_doi.lower() == doi.lower():
+                if not isinstance(result, dict):
+                    continue
+                result_doi = result.get("doi")
+                if (
+                    isinstance(result_doi, str)
+                    and result_doi.strip().casefold() == expected_doi
+                ):
                     pmcid = result.get("pmcid", "")
                     if pmcid and isinstance(pmcid, str):
                         self.logger.debug(f"Europe PMC找到PMCID: {doi} -> {pmcid}")
@@ -250,7 +257,7 @@ class DOIConverter(NCBIBaseModule):
             if title:
                 # 使用标题再次查询Europe PMC
                 self.logger.debug(f"使用标题查询Europe PMC: {title}")
-                return self._query_europepmc_by_title(title)
+                return self._query_europepmc_by_title(title, doi)
 
             return None
 
@@ -258,15 +265,16 @@ class DOIConverter(NCBIBaseModule):
             self.logger.error(f"从CrossRef提取信息失败 ({doi}): {str(e)}")
             return None
 
-    def _query_europepmc_by_title(self, title: str) -> str | None:
+    def _query_europepmc_by_title(self, title: str, doi: str) -> str | None:
         """
         通过标题查询Europe PMC（CrossRef备选方案的后续步骤）
 
         Args:
             title: 论文标题
+            doi: 原始 DOI，用于验证检索结果
 
         Returns:
-            PMCID字符串，如果找到返回None
+            匹配的 PMCID；无法验证时返回 None
         """
         # 应用速率限制
         self.doi_rate_limiter.wait_for_rate_limit()
@@ -283,16 +291,8 @@ class DOIConverter(NCBIBaseModule):
             )
 
             if response and response.status_code == 200:
-                data = response.json()
-                results = data.get("resultList", {}).get("result", [])
-
-                if results:
-                    # 返回第一个有PMCID的结果
-                    for result in results:
-                        pmcid = result.get("pmcid", "")
-                        if pmcid and isinstance(pmcid, str):
-                            self.logger.debug(f"通过标题找到PMCID: {title} -> {pmcid}")
-                            return str(pmcid)
+                # 标题仅用于查找候选文献，不足以确认是同一篇。
+                return self._parse_europepmc_response(response.json(), doi)
 
             return None
 

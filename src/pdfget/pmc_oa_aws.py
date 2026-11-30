@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import xml.etree.ElementTree as ET
+from contextlib import closing
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import cast
 
 import requests
@@ -100,15 +102,42 @@ class PMCOAAWSService:
         return s3_url
 
     def _download_pdf(self, url: str, output_path: Path) -> bool:
-        """Download a PDF to the target path."""
+        """Publish a streamed PDF only after validation and a successful write."""
+        temporary_path: Path | None = None
+        signature = b"%PDF-"
+        header = b""
+        tail = b""
         try:
-            response = self.session.get(url, stream=True, timeout=30)
-            response.raise_for_status()
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(output_path, "wb") as file:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
+            with closing(self.session.get(url, stream=True, timeout=30)) as response:
+                response.raise_for_status()
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                with NamedTemporaryFile(
+                    mode="wb",
+                    dir=output_path.parent,
+                    prefix=".pdfget-",
+                    suffix=".part",
+                    delete=False,
+                ) as file:
+                    temporary_path = Path(file.name)
+                    for chunk in response.iter_content(chunk_size=8192):
+                        if not chunk:
+                            continue
+                        if len(header) < len(signature):
+                            header += chunk[: len(signature) - len(header)]
+                            if not signature.startswith(header):
+                                self.logger.error(
+                                    "AWS download does not have a PDF header"
+                                )
+                                return False
+                        tail = (tail + chunk)[-1024:]
                         file.write(chunk)
+            if header != signature or not tail.rstrip().endswith(b"%%EOF"):
+                self.logger.error(
+                    "AWS download is empty or incomplete (missing PDF header or EOF)"
+                )
+                return False
+            temporary_path.replace(output_path)
+            temporary_path = None
             return True
         except requests.RequestException as exc:
             self.logger.error(f"AWS PDF download failed: {exc}")
@@ -116,8 +145,16 @@ class PMCOAAWSService:
         except OSError as exc:
             self.logger.error(f"AWS PDF save failed: {exc}")
             return False
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    self.logger.warning(f"AWS PDF temporary file cleanup failed: {exc}")
 
-    def download_pdf(self, pmcid: str, output_path: Path) -> dict[str, str | bool | int]:
+    def download_pdf(
+        self, pmcid: str, output_path: Path
+    ) -> dict[str, str | bool | int]:
         """Download PMC OA PDF from AWS for a given PMCID."""
         if not pmcid.startswith("PMC"):
             pmcid = f"PMC{pmcid}"

@@ -51,7 +51,9 @@ class TestArxivSearcher:
         assert paper["year"] == "2023"
 
     def test_search_papers_arxiv_source(self):
-        with patch.object(self.searcher, "search_arxiv", return_value=[]) as mock_search:
+        with patch.object(
+            self.searcher, "search_arxiv", return_value=[]
+        ) as mock_search:
             self.searcher.search_papers("transformer", source="arxiv")
             mock_search.assert_called_once_with("transformer", 50)
 
@@ -73,8 +75,22 @@ class TestArxivFetcher:
             }
         ]
 
-        papers = self.fetcher.search_papers("transformer", source="arxiv", use_cache=False)
+        papers = self.fetcher.search_papers(
+            "transformer", source="arxiv", use_cache=False
+        )
 
         assert len(papers) == 1
         assert papers[0]["arxiv_id"] == "2301.12345"
         mock_search.assert_called_once_with("transformer", 50, "arxiv")
+
+
+def test_legacy_arxiv_result_keeps_archive_prefix(monkeypatch):
+    monkeypatch.setattr("pdfget.searcher.time.sleep", lambda _seconds: None)
+    session = Mock()
+    session.get.return_value.text = ARXIV_ATOM_RESPONSE.replace(
+        "2301.12345v2", "hep-th/9901001v1"
+    )
+    (paper,) = PaperSearcher(session).search_arxiv("example", limit=1)
+
+    assert paper["arxiv_id"] == "hep-th/9901001v1"
+    assert paper["download_url"] == "http://arxiv.org/pdf/hep-th/9901001v1"

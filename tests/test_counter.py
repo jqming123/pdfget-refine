@@ -5,8 +5,11 @@ import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import requests
+
 from src.pdfget.config import COUNT_BATCH_SIZE, COUNT_MAX_WORKERS
 from src.pdfget.counter import PMCIDCounter
+from src.pdfget.formatter import StatsFormatter
 
 
 class TestPMCIDCounter:
@@ -85,10 +88,10 @@ class TestPMCIDCounter:
         """测试从缓存数据生成统计信息"""
         test_papers = [
             {"pmcid": "PMC1234567"},
-            {"pmcid": None},
+            {"pmcid": None, "pmcid_checked": True},
             {"pmcid": "PMC7654321"},
             {"pmcid": "PMC9999999"},
-            {"pmcid": None},
+            {"pmcid": None, "pmcid_checked": True},
         ]
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -115,7 +118,7 @@ class TestPMCIDCounter:
         # 模拟缓存数据
         test_papers = [
             {"pmcid": "PMC1234567"},
-            {"pmcid": None},
+            {"pmcid": None, "pmcid_checked": True},
             {"pmcid": "PMC7654321"},
         ]
 
@@ -132,7 +135,7 @@ class TestPMCIDCounter:
                 json.dump(test_papers, f)
 
             # 执行统计
-            stats = counter.count_pmcid("test query", use_cache=True)
+            stats = counter.count_pmcid("test query", limit=3, use_cache=True)
 
             # 验证结果
             assert stats["query"] == "test query"
@@ -148,7 +151,7 @@ class TestPMCIDCounter:
         mock_fetcher = MagicMock()
         mock_fetcher.search_papers.return_value = [
             {"pmcid": "PMC1234567"},
-            {"pmcid": None},
+            {"pmcid": None, "pmcid_checked": True},
         ]
         mock_fetcher_class.return_value = mock_fetcher
 
@@ -162,7 +165,11 @@ class TestPMCIDCounter:
 
             # 验证调用了搜索
             mock_fetcher.search_papers.assert_called_once_with(
-                "test query", limit=5000, fetch_pmcid=True
+                "test query",
+                limit=5000,
+                source="pubmed",
+                use_cache=True,
+                fetch_pmcid=True,
             )
 
             # 验证结果
@@ -212,3 +219,81 @@ class TestPMCIDCounter:
             # 应该能从 europe_pmc 加载
             result = counter._load_cache("test query")
             assert result == test_papers
+
+
+def test_counter_pubmed_reports_unverified_records_separately(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.pdfget.counter.COUNT_BATCH_SIZE", 2)
+    monkeypatch.setattr("src.pdfget.counter.COUNT_MAX_WORKERS", 1)
+    monkeypatch.setattr("src.pdfget.counter.time.sleep", lambda _: None)
+    counter = PMCIDCounter(cache_dir=str(tmp_path))
+    counter.session = MagicMock(spec=requests.Session)
+    search = MagicMock()
+    search.json.return_value = {
+        "esearchresult": {"idlist": ["111", "222", "333", "444"], "count": "6"}
+    }
+    partial = MagicMock()
+    partial.text = """
+    <PubmedArticleSet>
+      <PubmedArticle>
+        <MedlineCitation><PMID>111</PMID></MedlineCitation>
+        <PubmedData><ArticleIdList><ArticleId IdType="pmc">PMC1</ArticleId></ArticleIdList></PubmedData>
+      </PubmedArticle>
+      <PubmedArticle>
+        <MedlineCitation><PMID>999</PMID></MedlineCitation>
+      </PubmedArticle>
+    </PubmedArticleSet>
+    """
+
+    def get(url, *, params, timeout):
+        if url.endswith("esearch.fcgi"):
+            return search
+        if params["id"] == "111,222":
+            return partial
+        raise requests.Timeout("batch unavailable")
+
+    counter.session.get.side_effect = get
+    stats = counter.count_pmcid("example", use_cache=False, trigger_search=False)
+    assert {
+        k: stats[k]
+        for k in (
+            "total",
+            "checked",
+            "unchecked",
+            "with_pmcid",
+            "without_pmcid",
+            "rate",
+        )
+    } == {
+        "total": 6,
+        "checked": 1,
+        "unchecked": 3,
+        "with_pmcid": 1,
+        "without_pmcid": 0,
+        "rate": 100.0,
+    }
+    assert "未能检查: 3" in StatsFormatter.format_console(stats)
+    assert "| 未能检查 | 3 |" in StatsFormatter.format_markdown(stats)
+    assert json.loads(StatsFormatter.format_json(stats))["statistics"]["unchecked"] == 3
+
+
+def test_counter_legacy_pubmed_cache_without_verification_is_uncertain(tmp_path):
+    counter = PMCIDCounter(cache_dir=str(tmp_path))
+    stats = counter._statistics_from_cache(
+        [
+            {"pmcid": "PMC1"},
+            {"pmcid": None, "pmcid_checked": True},
+            {"pmcid": None, "pmcid_checked": False},
+            {"pmcid": ""},
+            {"pmcid": "", "source": "europe_pmc"},
+        ]
+    )
+    assert (stats["checked"], stats["unchecked"], stats["without_pmcid"]) == (3, 2, 2)
+
+
+def test_counter_report_no_checked_records_does_not_claim_all_lack_pmcid(tmp_path):
+    counter = PMCIDCounter(cache_dir=str(tmp_path))
+    stats = counter._statistics_from_cache([{"pmcid": "", "pmcid_checked": False}])
+    markdown = StatsFormatter.format_markdown(stats)
+    assert "| 无PMCID | 0 | N/A |" in markdown
+    assert "总数预估" not in markdown
+    assert "N/A" in StatsFormatter.format_console(stats)

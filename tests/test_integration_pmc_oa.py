@@ -14,7 +14,7 @@ S3_LIST = f"{S3}/?list-type=2&prefix={PMCID}.&delimiter=/"
 S3_METADATA = f"{S3}/metadata/{VERSION}.json"
 S3_PDF = f"{S3}/{VERSION}/{VERSION}.pdf"
 EUROPE_PMC = f"https://europepmc.org/articles/{PMCID}?pdf=render"
-PDF = b"%PDF-1.7\nfixture\n"
+PDF = b"%PDF-1.7\nfixture\n%%EOF\n"
 
 
 @pytest.mark.integration
@@ -80,7 +80,12 @@ def test_pmcid_cli_download_sources(
     else:
         requests_mock.get(EUROPE_PMC, text="not a PDF")
 
-    cli.main()
+    if downloaded:
+        cli.main()
+    else:
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
 
     assert [
         request.url for request in requests_mock.request_history

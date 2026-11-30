@@ -22,15 +22,24 @@ class TestDOIIntegration:
         return PaperFetcher(cache_dir="test_cache", output_dir="test_output")
 
     # 集成测试1: CSV文件中包含DOI的完整流程
+    @patch("src.pdfget.doi_converter.DOIConverter.batch_doi_to_pmcid")
+    @patch("src.pdfget.pmcid.PMCIDRetriever.process_papers")
     @patch("src.pdfget.manager.UnifiedDownloadManager.download_batch")
-    def test_csv_with_dois_complete_flow(self, mock_download, fetcher):
+    def test_csv_with_dois_complete_flow(
+        self, mock_download, mock_convert_pmids, mock_convert_dois, fetcher
+    ):
         """
         测试: CSV文件包含DOI时的完整处理流程
         """
-        # 模拟下载结果
-        mock_download.return_value = [
-            {"pmcid": "PMC123456", "success": True, "path": "test1.pdf"},
-            {"pmcid": "PMC789012", "success": True, "path": "test2.pdf"},
+        mock_convert_dois.return_value = {
+            "10.1186/s12916-020-01690-4": "PMC123456",
+            "10.1016/j.cell.2020.01.021": "PMC789012",
+        }
+        mock_convert_pmids.return_value = [
+            {"pmid": "38238491", "pmcid": "PMC100000"}
+        ]
+        mock_download.side_effect = lambda papers: [
+            {"pmcid": paper["pmcid"], "success": True} for paper in papers
         ]
 
         # 模拟CSV数据（包含DOI）
@@ -56,7 +65,9 @@ PMC12345,Paper 4 PMCID"""
             mock_download.assert_called_once()
 
             # 验证结果包含所有标识符
-            assert len(results) >= 2  # 至少包含DOI转换的结果
+            assert [row["pmcid"] for row in results] == [
+                "PMC123456", "PMC789012", "PMC100000", "PMC12345"
+            ]
 
         finally:
             # 清理临时文件
@@ -126,16 +137,19 @@ PMC12345,Paper 4 PMCID"""
         assert "PMC333333" in classified["pmcids"]
 
     # 集成测试4: DOI转换失败时的处理
+    @patch("src.pdfget.doi_converter.DOIConverter.batch_doi_to_pmcid")
     @patch("src.pdfget.manager.UnifiedDownloadManager.download_batch")
-    def test_doi_conversion_failure_handling(self, mock_download, fetcher):
+    def test_doi_conversion_failure_handling(self, mock_download, mock_convert, fetcher):
         """
         测试: DOI转换失败时的处理
         """
-        # 执行不存在的DOI下载（预期会失败并返回空结果）
+        mock_convert.return_value = {"10.1000/nonexistent.doi": None}
         result = fetcher.download_from_unified_input("10.1000/nonexistent.doi")
 
-        # 验证结果为空列表（因为DOI转换失败，没有可下载的PMCID）
-        assert result == []
+        assert len(result) == 1
+        assert result[0]["input_identifier"] == "10.1000/nonexistent.doi"
+        assert result[0]["success"] is False
+        assert "DOI" in result[0]["error"]
 
         # 验证下载未被调用（因为没有可用的PMCID）
         mock_download.assert_not_called()
@@ -194,8 +208,10 @@ PMC12345,Paper 4 PMCID"""
         # 执行不存在的DOI，验证系统能够正常处理错误情况
         result = fetcher.download_from_unified_input("invalid.doi.format")
 
-        # 验证返回空结果而不是抛出异常
-        assert result == []
+        # 保留无效输入的失败结果，而不是抛出异常。
+        assert len(result) == 1
+        assert result[0]["input_identifier"] == "invalid.doi.format"
+        assert result[0]["success"] is False
 
         # 验证fetcher有logger属性（用于日志记录）
         assert hasattr(fetcher, "logger")

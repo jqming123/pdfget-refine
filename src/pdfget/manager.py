@@ -82,6 +82,9 @@ class UnifiedDownloadManager:
         return PaperFetcher(
             cache_dir=str(self.fetcher.cache_dir),
             output_dir=str(self.fetcher.output_dir),
+            default_source=self.fetcher.default_source,
+            email=self.fetcher.email,
+            api_key=self.fetcher.api_key,
             pmc_source=self.fetcher.pmc_source,
         )
 
@@ -136,15 +139,13 @@ class UnifiedDownloadManager:
                 try:
                     ordered_results[index] = future.result()
                 except Exception as exc:
-                    ordered_results[index] = (
-                        {
-                            "doi": paper.get("doi", ""),
-                            "pmcid": paper.get("pmcid", ""),
-                            "arxiv_id": paper.get("arxiv_id", ""),
-                            "success": False,
-                            "error": str(exc),
-                        }
-                    )
+                    ordered_results[index] = {
+                        "doi": paper.get("doi", ""),
+                        "pmcid": paper.get("pmcid", ""),
+                        "arxiv_id": paper.get("arxiv_id", ""),
+                        "success": False,
+                        "error": str(exc),
+                    }
 
         return [
             result

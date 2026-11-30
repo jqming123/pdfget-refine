@@ -5,10 +5,13 @@
 遵循KISS原则：Keep It Simple, Stupid
 """
 
+import csv
 import json
 import time
+from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import requests
 
@@ -32,6 +35,12 @@ from .searcher import PaperSearcher
 from .utils.cache_manager import CacheManager
 from .utils.error_handling import handle_ncbi_errors
 from .utils.identifier_utils import IdentifierUtils
+
+
+class _InputIdentifier(NamedTuple):
+    value: str
+    position: int
+    row: int | None = None
 
 
 class PaperFetcher(NCBIBaseModule):
@@ -100,7 +109,7 @@ class PaperFetcher(NCBIBaseModule):
 
     def _get_cache_key(self, query: str, source: str) -> str:
         """获取缓存键"""
-        return f"search:{source}:{query}"
+        return f"search:v2:{source}:{query}"
 
     @handle_ncbi_errors(default_return=[])
     def search_papers(
@@ -124,52 +133,58 @@ class PaperFetcher(NCBIBaseModule):
         Returns:
             文献列表
         """
+        if limit <= 0:
+            return []
         source = source or self.default_source
         cache_key = self._get_cache_key(query, source)
+        cached = self.cache_manager.get(cache_key) if use_cache else None
+        cache_entry = cached if isinstance(cached, dict) else {}
+        cache_hit = (
+            bool(cache_entry)
+            and isinstance(cache_entry.get("requested_limit"), int)
+            and cache_entry["requested_limit"] >= limit
+            and isinstance(cache_entry.get("papers"), list)
+        )
+        if cache_hit:
+            papers = cast(list[dict[Any, Any]], cache_entry["papers"])
+            self.logger.info(f"从缓存加载最多 {limit} 条结果")
+        else:
+            papers = self.searcher.search_papers(query, limit, source)[:limit]
+            if papers and source == "europe_pmc":
+                papers = self.abstract_supplementor.supplement_abstracts_batch(papers)
 
-        # 检查缓存
-        cached_papers = self.cache_manager.get(cache_key) if use_cache else None
-        if cached_papers:
-            self.logger.info(f"从缓存加载 {len(cached_papers)} 条结果")
-            # 如果需要PMCID且缓存中没有，检查并添加
-            if fetch_pmcid and not any(p.get("pmcid") for p in cached_papers):
-                cached_papers = self.add_pmcids(cached_papers)
-                # 更新缓存
-                self.cache_manager.set(
-                    cache_key, cached_papers, ttl=3600
-                )  # 1小时TTL
-            return cached_papers  # type: ignore[no-any-return]
+        selected = papers[:limit]
+        pending = [
+            index
+            for index, paper in enumerate(selected)
+            if fetch_pmcid
+            and source in ("pubmed", "both", "all")
+            and paper.get("source", "pubmed") == "pubmed"
+            and paper.get("pmid")
+            and not paper.get("pmcid")
+            and not paper.get("pmcid_checked")
+        ]
+        if pending:
+            enriched = self.add_pmcids([selected[index] for index in pending])
+            for index, paper in zip(pending, enriched, strict=True):
+                selected[index] = {
+                    **paper,
+                    **normalize_paper_record(paper),
+                }
 
-        # 执行搜索
-        papers = self.searcher.search_papers(query, limit, source)
-
-        # 自动获取PMCID（如果需要且是PubMed数据源）
-        if (
-            fetch_pmcid
-            and papers
-            and (
-                source == "pubmed"
-                or (source is None and self.default_source == "pubmed")
+        if use_cache and papers and (not cache_hit or pending):
+            self.cache_manager.set(
+                cache_key,
+                {
+                    "requested_limit": cache_entry["requested_limit"]
+                    if cache_hit
+                    else limit,
+                    "papers": selected + papers[limit:],
+                },
+                ttl=3600,
             )
-        ):
-            papers = self.add_pmcids(papers)
 
-        # 补充缺失的摘要（MVP版本：仅对Europe PMC数据源）
-        if papers and (source == "europe_pmc"):
-            self.logger.info("开始补充缺失的摘要...")
-            original_abstract_count = sum(1 for p in papers if p.get("abstract"))
-            papers = self.abstract_supplementor.supplement_abstracts_batch(papers)
-            supplemented_count = (
-                sum(1 for p in papers if p.get("abstract")) - original_abstract_count
-            )
-            if supplemented_count > 0:
-                self.logger.info(f"成功补充 {supplemented_count} 个摘要")
-
-        # 保存到缓存（包含PMCID和摘要信息）
-        if use_cache and papers:
-            self.cache_manager.set(cache_key, papers, ttl=3600)  # 1小时TTL
-
-        return cast(list[dict[Any, Any]], papers)
+        return selected
 
     def add_pmcids(
         self, papers: list[dict], use_fallback: bool | None = None
@@ -227,85 +242,27 @@ class PaperFetcher(NCBIBaseModule):
         return "\t" if ext == ".tsv" else ","
 
     def _read_identifiers_from_csv(
-        self, csv_path: str, id_column: str = "ID"
+        self, csv_path: str, id_column: str | None = None
     ) -> dict[str, list[str]]:
-        """
-        从 CSV/TSV 文件读取混合类型的标识符列表
-
-        Args:
-            csv_path: CSV/TSV 文件路径
-            id_column: 标识符列名
-
-        Returns:
-            字典，包含分类后的标识符:
-            {
-                'pmcids': [PMCID列表],
-                'pmids': [PMID列表],
-                'dois': [DOI列表],
-                'arxiv_ids': [arXiv ID 列表]
-            }
-        """
-        import csv
-        import os
-
-        if not os.path.exists(csv_path):
-            raise FileNotFoundError(f"CSV/TSV 文件不存在: {csv_path}")
-
-        delimiter = self._get_delimiter_for_path(csv_path)
-
+        """Compatibility helper returning identifiers grouped by type."""
         identifiers: dict[str, list[str]] = {
             "pmcids": [],
             "pmids": [],
             "dois": [],
             "arxiv_ids": [],
         }
-
-        with open(csv_path, encoding="utf-8") as f:
-            csv_reader = csv.reader(f, delimiter=delimiter)
-
-            # 读取第一行作为表头
-            header = next(csv_reader, None)
-            if header is None:
-                return identifiers
-
-            # 查找标识符列的索引
-            id_col_index = 0  # 默认第一列
-            if header:
-                for i, col in enumerate(header):
-                    if col.strip().lower() == id_column.lower():
-                        id_col_index = i
-                        break
-
-            # 读取数据行
-            for row in csv_reader:
-                if not row:  # 跳过空行
-                    continue
-
-                if id_col_index < len(row):
-                    identifier = row[id_col_index].strip()
-
-                    if not identifier:  # 跳过空标识符
-                        continue
-
-                    # 检测标识符类型并分类
-                    id_type = IdentifierUtils.detect_identifier_type(identifier)
-
-                    if id_type == "pmcid":
-                        # 标准化 PMCID 格式
-                        normalized_pmcid = IdentifierUtils.format_pmcid(identifier)
-                        if normalized_pmcid:
-                            identifiers["pmcids"].append(normalized_pmcid)
-                    elif id_type == "pmid":
-                        identifiers["pmids"].append(identifier)
-                    elif id_type == "doi":
-                        identifiers["dois"].append(identifier)
-                    elif id_type == "arxiv":
-                        normalized_arxiv_id: str | None = (
-                            IdentifierUtils.normalize_arxiv_id(identifier)
-                        )
-                        if normalized_arxiv_id:
-                            identifiers["arxiv_ids"].append(normalized_arxiv_id)
-                    # 忽略 'unknown' 类型
+        for row in self._iter_csv_identifiers(csv_path, id_column):
+            kind = IdentifierUtils.detect_identifier_type(row.value)
+            if kind == "pmcid":
+                normalized = IdentifierUtils.format_pmcid(row.value)
+                if normalized:
+                    identifiers["pmcids"].append(normalized)
+            elif kind in ("pmid", "doi"):
+                identifiers[f"{kind}s"].append(row.value)
+            elif kind == "arxiv":
+                arxiv_id = IdentifierUtils.normalize_arxiv_id(row.value)
+                if arxiv_id:
+                    identifiers["arxiv_ids"].append(arxiv_id)
 
         self.logger.info(
             f"从 CSV/TSV 读取标识符: PMCID={len(identifiers['pmcids'])}, "
@@ -486,90 +443,152 @@ class PaperFetcher(NCBIBaseModule):
 
         return pmcids
 
+    def _iter_csv_identifiers(
+        self, csv_path: str, id_column: str | None
+    ) -> Iterator[_InputIdentifier]:
+        """Yield nonblank identifiers with their original CSV/TSV positions."""
+        with open(csv_path, encoding="utf-8-sig", newline="") as file:
+            reader = csv.reader(file, delimiter=self._get_delimiter_for_path(csv_path))
+            header = next(reader, [])
+            columns = [name.strip().casefold() for name in header]
+            if id_column is not None:
+                try:
+                    column_index = columns.index(id_column.strip().casefold())
+                except ValueError:
+                    raise ValueError(
+                        f"CSV/TSV 中找不到指定的标识符列: {id_column}"
+                    ) from None
+            elif not columns:
+                return
+            else:
+                column_index = next(
+                    (
+                        columns.index(name)
+                        for name in ("id", "pmcid", "doi", "pmid")
+                        if name in columns
+                    ),
+                    0,
+                )
+
+            index = 0
+            while True:
+                row_number = reader.line_num + 1
+                row = next(reader, None)
+                if row is None:
+                    break
+                index += 1
+                if column_index < len(row) and (value := row[column_index].strip()):
+                    yield _InputIdentifier(value, index, row_number)
+
+    def _download_identifier_rows(
+        self,
+        rows: Iterator[_InputIdentifier],
+        limit: int | None,
+        max_workers: int,
+        base_delay: float | None,
+    ) -> list[dict[str, Any]]:
+        """Resolve a bounded input prefix and keep one result per original entry."""
+        selected = list(
+            islice(rows, limit) if limit is not None and limit > 0 else rows
+        )
+        if not selected:
+            return []
+        identifiers = [
+            (row, IdentifierUtils.detect_identifier_type(row.value)) for row in selected
+        ]
+
+        pmids = dict.fromkeys(row.value for row, kind in identifiers if kind == "pmid")
+        pmid_map = (
+            {
+                paper["pmid"]: paper["pmcid"]
+                for paper in self.pmcid_retriever.process_papers(
+                    [{"pmid": pmid, "title": f"PMID: {pmid}"} for pmid in pmids]
+                )
+                if paper.get("pmid") and paper.get("pmcid")
+            }
+            if pmids
+            else {}
+        )
+        dois = list(
+            dict.fromkeys(row.value for row, kind in identifiers if kind == "doi")
+        )
+        doi_map = self.doi_converter.batch_doi_to_pmcid(dois) if dois else {}
+
+        results: list[dict[str, Any]] = []
+        pending: list[tuple[int, dict[str, Any]]] = []
+        for row, kind in identifiers:
+            metadata: dict[str, Any] = {
+                "input_identifier": row.value,
+                "input_index": row.position,
+            }
+            if row.row is not None:
+                metadata["input_row"] = row.row
+            pmcid = ""
+            arxiv_id = ""
+            if kind == "pmcid":
+                pmcid = IdentifierUtils.format_pmcid(row.value)
+            elif kind == "pmid":
+                pmcid = pmid_map.get(row.value, "")
+            elif kind == "doi":
+                pmcid = doi_map.get(row.value) or ""
+            elif kind == "arxiv":
+                arxiv_id = IdentifierUtils.normalize_arxiv_id(row.value) or ""
+
+            if pmcid or arxiv_id:
+                source = "mixed_identifiers" if row.row is not None else "direct_pmcid"
+                if arxiv_id:
+                    source = "direct_arxiv"
+                paper = normalize_paper_record(
+                    {
+                        "pmcid": pmcid,
+                        "arxiv_id": arxiv_id,
+                        "title": f"PMCID: {pmcid}" if pmcid else f"arXiv: {arxiv_id}",
+                        "source": source,
+                    },
+                    source,
+                    matched_by=kind,
+                )
+                pending.append((len(results), cast(dict[str, Any], paper)))
+            else:
+                metadata["success"] = False
+                metadata["error"] = (
+                    f"无法将 {kind.upper()} 转换为 PMCID"
+                    if kind in ("doi", "pmid")
+                    else "无法识别的标识符"
+                )
+            results.append(metadata)
+
+        if pending:
+            from .manager import UnifiedDownloadManager
+
+            manager = UnifiedDownloadManager(
+                fetcher=self,
+                max_workers=max_workers,
+                base_delay=base_delay
+                if base_delay is not None
+                else DOWNLOAD_BASE_DELAY,
+            )
+            downloaded = manager.download_batch([paper for _, paper in pending])
+            for (slot, _), result in zip(pending, downloaded, strict=True):
+                results[slot] = {**result, **results[slot]}
+
+        return results
+
     def download_from_identifiers(
         self,
         csv_path: str,
-        id_column: str = "ID",
+        id_column: str | None = None,
         limit: int | None = None,
         max_workers: int = 1,
         base_delay: float | None = None,
     ) -> list[dict]:
-        """
-        从 CSV/TSV 文件读取混合类型标识符（PMCID/PMID/DOI）并下载 PDF
-
-        Args:
-            csv_path: CSV/TSV 文件路径
-            id_column: 标识符列名（默认 "ID"）
-            limit: 限制下载数量
-            max_workers: 最大并发数
-            base_delay: 基础延迟时间（秒，None时使用默认值）
-
-        Returns:
-            下载结果列表
-        """
-        # 1. 读取并分类标识符
-        identifiers = self._read_identifiers_from_csv(csv_path, id_column)
-
-        # 2. 转换 PMID 为 PMCID
-        pmcids_from_pmids = []
-        if identifiers["pmids"]:
-            self.logger.info(f"发现 {len(identifiers['pmids'])} 个 PMID，开始转换...")
-            pmcids_from_pmids = self._convert_pmids_to_pmcids(identifiers["pmids"])
-
-        # 3. 合并所有 PMCID
-        all_pmcids = identifiers["pmcids"] + pmcids_from_pmids
-
-        # 4. 转换 DOI 为 PMCID
-        pmcids_from_dois = []
-        if identifiers["dois"]:
-            self.logger.info(f"发现 {len(identifiers['dois'])} 个 DOI，开始转换...")
-            pmcids_from_dois = self._convert_dois_to_pmcids(identifiers["dois"])
-
-        # 5. 合并所有 PMCID（包括DOI转换得到的）
-        all_pmcids = all_pmcids + pmcids_from_dois
-
-        # 6. 构建论文列表
-        papers = [
-            normalize_paper_record(
-                {"pmcid": pmcid, "title": f"PMCID: {pmcid}", "source": "mixed_identifiers"},
-                "mixed_identifiers",
-                matched_by="pmcid",
-            )
-            for pmcid in all_pmcids
-        ]
-        papers.extend(
-            normalize_paper_record(
-                {
-                    "arxiv_id": arxiv_id,
-                    "title": f"arXiv: {arxiv_id}",
-                    "source": "direct_arxiv",
-                },
-                "direct_arxiv",
-                matched_by="arxiv_id",
-            )
-            for arxiv_id in identifiers.get("arxiv_ids", [])
+        """Download mixed CSV/TSV identifiers in their original input order."""
+        return self._download_identifier_rows(
+            self._iter_csv_identifiers(csv_path, id_column),
+            limit,
+            max_workers,
+            base_delay,
         )
-
-        # 6. 应用 limit 限制
-        if limit is not None and limit > 0:
-            papers = papers[:limit]
-
-        if not papers:
-            self.logger.warning("没有有效的标识符可以下载")
-            return []
-
-        self.logger.info(f"准备下载 {len(papers)} 篇文献")
-
-        # 7. 使用统一下载管理器下载
-        from .manager import UnifiedDownloadManager
-
-        download_manager = UnifiedDownloadManager(
-            fetcher=self,
-            max_workers=max_workers,
-            base_delay=base_delay if base_delay is not None else DOWNLOAD_BASE_DELAY,
-        )
-
-        return download_manager.download_batch(papers)
 
     def export_results(
         self, papers: list[dict], format: str = "json", filename: "str | None" = None
@@ -732,122 +751,26 @@ class PaperFetcher(NCBIBaseModule):
         Returns:
             下载结果列表
         """
-        # 检测输入类型
         input_type = self._detect_input_type(input_value)
-
         if input_type == "invalid":
             raise ValueError(f"无效的输入: {input_value}")
 
         if input_type == "csv_file":
-            # CSV/TSV文件输入
             self.logger.info(f"检测到CSV/TSV文件输入: {input_value}")
-
-            # 如果未指定列名，自动检测
-            if column is None:
-                detected_column = self._auto_detect_column(input_value)
-                if detected_column:
-                    self.logger.info(f"自动检测到列名: {detected_column}")
-                    column = detected_column
-                else:
-                    raise ValueError(f"无法自动检测CSV/TSV列名: {input_value}")
-
-            # 使用现有的download_from_identifiers方法
             return self.download_from_identifiers(
-                csv_path=input_value,
+                csv_path=input_value.strip(),
                 id_column=column,
                 limit=limit,
                 max_workers=max_workers,
                 base_delay=base_delay,
             )
 
-        elif input_type in ["single", "multiple"]:
-            # 直接输入的标识符
-            identifiers = self._parse_identifier_string(input_value)
-
-            if not identifiers:
-                raise ValueError(f"未找到有效的标识符: {input_value}")
-
-            self.logger.info(f"检测到 {len(identifiers)} 个标识符")
-
-            # 分类标识符
-            classified: dict[str, list[str]] = {
-                "pmcids": [],
-                "pmids": [],
-                "dois": [],
-                "arxiv_ids": [],
-            }
-
-            for identifier in identifiers:
-                id_type = IdentifierUtils.detect_identifier_type(identifier)
-
-                if id_type == "pmcid":
-                    normalized_pmcid = IdentifierUtils.format_pmcid(identifier)
-                    if normalized_pmcid:
-                        classified["pmcids"].append(normalized_pmcid)
-                elif id_type == "pmid":
-                    classified["pmids"].append(identifier)
-                elif id_type == "doi":
-                    classified["dois"].append(identifier)
-                elif id_type == "arxiv":
-                    normalized_arxiv_id: str | None = (
-                        IdentifierUtils.normalize_arxiv_id(identifier)
-                    )
-                    if normalized_arxiv_id:
-                        classified["arxiv_ids"].append(normalized_arxiv_id)
-
-            # 转换PMID为PMCID
-            pmcids_from_pmids = []
-            if classified["pmids"]:
-                pmcids_from_pmids = self._convert_pmids_to_pmcids(classified["pmids"])
-
-            # 处理DOI转换
-            pmcids_from_dois = []
-            if classified["dois"]:
-                self.logger.info(f"开始转换 {len(classified['dois'])} 个DOI到PMCID")
-                pmcids_from_dois = self._convert_dois_to_pmcids(classified["dois"])
-
-            # 合并所有PMCID
-            all_pmcids = classified["pmcids"] + pmcids_from_pmids + pmcids_from_dois
-
-            papers = [
-                normalize_paper_record(
-                    {"pmcid": pmcid, "title": f"PMCID: {pmcid}"},
-                    "direct_pmcid",
-                    matched_by="pmcid",
-                )
-                for pmcid in all_pmcids
-            ]
-            papers.extend(
-                normalize_paper_record(
-                    {
-                        "arxiv_id": arxiv_id,
-                        "title": f"arXiv: {arxiv_id}",
-                        "source": "direct_arxiv",
-                    },
-                    "direct_arxiv",
-                    matched_by="arxiv_id",
-                )
-                for arxiv_id in classified["arxiv_ids"]
-            )
-
-            if not papers:
-                self.logger.warning("没有找到可下载的标识符")
-                return []
-
-            # 应用限制
-            if limit:
-                papers = papers[:limit]
-
-            # 下载
-            from .manager import UnifiedDownloadManager
-
-            download_manager = UnifiedDownloadManager(
-                fetcher=self, max_workers=max_workers
-            )
-            return download_manager.download_batch(papers)
-
-        else:
-            raise ValueError(f"未知的输入类型: {input_type}")
+        rows = (
+            _InputIdentifier(value, index)
+            for index, field in enumerate(input_value.split(","), start=1)
+            if (value := field.strip())
+        )
+        return self._download_identifier_rows(rows, limit, max_workers, base_delay)
 
     def __enter__(self) -> "PaperFetcher":
         """支持上下文管理器"""

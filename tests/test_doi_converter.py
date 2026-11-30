@@ -212,6 +212,40 @@ class TestDOIConverter:
         assert result == "PMC123456789"
         mock_crossref.assert_called_once_with("10.1000/test.doi")
 
+    @pytest.mark.parametrize(
+        ("candidates", "expected_pmcid"),
+        [
+            ([{"doi": "10.1000/other", "pmcid": "PMC111"}], None),
+            (
+                [
+                    {"doi": "10.1000/other", "pmcid": "PMC111"},
+                    {"pmcid": "PMC222"},
+                    {"doi": " 10.1000/SAME ", "pmcid": "PMC333"},
+                ],
+                "PMC333",
+            ),
+            ([{"pmcid": "PMC222"}, {"doi": None, "pmcid": "PMC444"}], None),
+        ],
+        ids=["same-title-wrong-doi", "matching-later-candidate", "missing-doi"],
+    )
+    def test_title_fallback_requires_exact_doi(
+        self, converter, session, monkeypatch, candidates, expected_pmcid
+    ):
+        monkeypatch.setattr(
+            converter.doi_rate_limiter, "wait_for_rate_limit", Mock()
+        )
+        empty = Mock(status_code=200)
+        empty.json.return_value = {"resultList": {"result": []}}
+        crossref = Mock(status_code=200)
+        crossref.json.return_value = {"message": {"title": ["Shared title"]}}
+        by_title = Mock(status_code=200)
+        by_title.json.return_value = {"resultList": {"result": candidates}}
+        session.get.side_effect = [empty, crossref, by_title]
+
+        assert converter.doi_to_pmcid("10.1000/same") == expected_pmcid
+        assert session.get.call_count == 3
+        assert session.get.call_args.kwargs["params"]["query"] == 'title:"Shared title"'
+
     # 测试用例8: 缓存机制
     def test_doi_to_pmcid_caching(self, converter, session):
         """

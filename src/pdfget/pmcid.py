@@ -113,7 +113,7 @@ class PMCIDRetriever(NCBIBaseModule):
         return IdentifierUtils.format_pmcid(pmcid, with_prefix=True)
 
     def _fetch_pmcid_batch(
-        self, pmids: list[str], batch_size: int = 50
+        self, pmids: list[str], batch_size: int = 50, *, checked_pmids: set[str] | None = None
     ) -> dict[str, str]:
         """
         使用 ESummary 批量获取 PMCID
@@ -121,6 +121,7 @@ class PMCIDRetriever(NCBIBaseModule):
         Args:
             pmids: PMID 列表
             batch_size: 每批处理的数量（NCBI 推荐最多 100）
+            checked_pmids: 可选，记录 API 已返回且能确认 PMCID 状态的 PMID
 
         Returns:
             PMID 到 PMCID 的映射字典
@@ -165,49 +166,42 @@ class PMCIDRetriever(NCBIBaseModule):
                 # 解析响应
                 data = response.json()
 
-                if "result" not in data:
+                result_data = data.get("result")
+                if not isinstance(result_data, dict):
                     self.logger.warning(f"第 {batch_num} 批响应格式异常")
                     continue
 
-                # 提取 PMCID
                 batch_results = 0
                 for pmid in batch:
-                    # 检查 result 是否包含必要的信息
-                    if "result" not in data:
+                    article = result_data.get(pmid)
+                    if not isinstance(article, dict) or article.get("error"):
+                        continue
+                    articleids = article.get("articleids")
+                    if not isinstance(articleids, list):
                         continue
 
-                    # 有些响应格式可能不同
-                    result_data = data["result"]
-                    if not isinstance(result_data, dict):
-                        continue
-
-                    # 获取 uids 列表（如果有）
-                    uids = result_data.get("uids", [])
-                    if pmid not in uids and pmid not in result_data:
-                        # 检查 pmid 是否在结果中
-                        continue
-
-                    # 获取文章数据
-                    article = result_data.get(pmid, {})
-                    articleids = article.get("articleids", [])
-
-                    # 确保 articleids 是一个列表
-                    if isinstance(articleids, list):
-                        for article_id in articleids:
-                            if (
-                                isinstance(article_id, dict)
-                                and article_id.get("idtype") == "pmc"
-                            ):
-                                pmcid = article_id.get("value", "")
-                                if pmcid:
-                                    pmcid = self._format_pmcid(pmcid)
-                                    pmid_to_pmcid[pmid] = pmcid
-                                    batch_results += 1
-                                    break
-                    elif articleids:
-                        self.logger.warning(
-                            f"articleids 不是列表: {type(articleids)} - {articleids}"
-                        )
+                    pmc_ids = [
+                        article_id.get("value")
+                        for article_id in articleids
+                        if isinstance(article_id, dict)
+                        and article_id.get("idtype") == "pmc"
+                    ]
+                    pmcid = next(
+                        (
+                            formatted
+                            for value in pmc_ids
+                            if isinstance(value, str)
+                            and (formatted := self._format_pmcid(value))
+                        ),
+                        "",
+                    )
+                    if pmcid:
+                        pmid_to_pmcid[pmid] = pmcid
+                        batch_results += 1
+                    # If a PMC ID was supplied but could not be parsed, do not
+                    # assert that the article lacks a PMCID.
+                    if checked_pmids is not None and (pmcid or not pmc_ids):
+                        checked_pmids.add(pmid)
 
                 self.logger.debug(f"第 {batch_num} 批获取到 {batch_results} 个 PMCID")
 
@@ -307,10 +301,11 @@ class PMCIDRetriever(NCBIBaseModule):
 
         if not pmids:
             self.logger.info("没有有效的 PMIDs，跳过 PMCID 获取")
-            return papers
+            return [{**paper, "pmcid_checked": bool(paper.get("pmcid"))} for paper in papers]
 
         # 批量获取 PMCID，最多重试3次
         pmid_to_pmcid = {}
+        checked_pmids: set[str] = set()
         remaining_pmids = pmids.copy()
         retry_count = 0
 
@@ -320,12 +315,14 @@ class PMCIDRetriever(NCBIBaseModule):
             )
 
             # 批量获取当前剩余的 PMIDs
-            batch_results = self._fetch_pmcid_batch(remaining_pmids)
+            batch_results = self._fetch_pmcid_batch(
+                remaining_pmids, checked_pmids=checked_pmids
+            )
             pmid_to_pmcid.update(batch_results)
 
             # 找出仍然失败的 PMIDs
             remaining_pmids = [
-                pmid for pmid in remaining_pmids if pmid not in batch_results
+                pmid for pmid in remaining_pmids if pmid not in checked_pmids
             ]
 
             if remaining_pmids:
@@ -351,12 +348,15 @@ class PMCIDRetriever(NCBIBaseModule):
 
         for paper in papers:
             updated_paper = paper.copy()
-            pmid = updated_paper.get("pmid", "")
+            pmid = (updated_paper.get("pmid") or "").strip()
 
             if pmid and pmid in pmid_to_pmcid:
                 updated_paper["pmcid"] = pmid_to_pmcid[pmid]
                 success_count += 1
 
+            updated_paper["pmcid_checked"] = bool(updated_paper.get("pmcid")) or (
+                pmid in checked_pmids
+            )
             updated_papers.append(updated_paper)
 
         self.logger.info(

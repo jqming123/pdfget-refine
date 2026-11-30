@@ -404,3 +404,22 @@ class TestPMCIDRetriever:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+def test_esummary_marks_explicit_absence_checked_but_not_omitted_records(monkeypatch):
+    monkeypatch.setattr("src.pdfget.pmcid.time.sleep", lambda _: None)
+    session = Mock()
+    session.get.return_value.json.return_value = {
+        "result": {
+            "uids": ["111", "222", "333"],
+            "111": {"articleids": [{"idtype": "pmc", "value": "PMC1"}]},
+            "222": {"articleids": [{"idtype": "pubmed", "value": "222"}]},
+        }
+    }
+    retriever = PMCIDRetriever(session)
+    result = retriever.process_papers([{"pmid": p} for p in ("111", "222", "333")])
+    assert [p["pmcid_checked"] for p in result] == [True, True, False]
+    assert result[0]["pmcid"] == "PMC1"
+    assert not result[1].get("pmcid")
+    assert [call.kwargs["params"]["id"] for call in session.get.call_args_list] == [
+        "111,222,333", "333", "333",
+    ]

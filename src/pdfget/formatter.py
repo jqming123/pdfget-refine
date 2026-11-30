@@ -2,6 +2,7 @@
 """统计结果格式化器"""
 
 import json
+import sys
 from datetime import datetime
 
 from . import config
@@ -21,14 +22,19 @@ class StatsFormatter:
         output.append(f"   检查文献数: {stats['checked']:,}")
         output.append(f"   有PMCID: {stats['with_pmcid']:,}")
         output.append(f"   无PMCID: {stats['without_pmcid']:,}")
-        output.append(f"   开放获取比例: {stats['rate']:.1f}%")
+        if unchecked := stats.get("unchecked", 0):
+            output.append(f"   未能检查: {unchecked:,}")
+        if stats["checked"]:
+            output.append(f"   开放获取比例: {stats['rate']:.1f}%")
+        else:
+            output.append("   开放获取比例: N/A（无已核查记录）")
         output.append(f"   耗时: {stats['elapsed_seconds']:.1f} 秒")
 
         if stats.get("processing_speed"):
             output.append(f"   处理速度: {stats['processing_speed']:.1f} 篇/秒")
 
         # 推算总数
-        if stats["total"] > stats["checked"]:
+        if 0 < stats["checked"] < stats["total"]:
             est_rate = stats["rate"] / 100
             est_pmcid = int(stats["total"] * est_rate)
             output.append(f"\n🎯 推算全部 {stats['total']:,} 篇文献:")
@@ -75,16 +81,16 @@ class StatsFormatter:
         output.append("")
         output.append("| 项目 | 数量 | 百分比 |")
         output.append("|------|------|--------|")
-        output.append(f"| 总文献数 | {stats['total']:,} | 100% |")
-        output.append(
-            f"| 检查文献数 | {stats['checked']:,} | {stats['checked'] / stats['total'] * 100:.1f}% |"
-        )
-        output.append(
-            f"| 有PMCID（开放获取） | {stats['with_pmcid']:,} | {stats['rate']:.1f}% |"
-        )
-        output.append(
-            f"| 无PMCID | {stats['without_pmcid']:,} | {100 - stats['rate']:.1f}% |"
-        )
+        total, checked = stats["total"], stats["checked"]
+        checked_percent = f"{checked / total * 100:.1f}%" if total else "N/A"
+        with_percent = f"{stats['rate']:.1f}%" if checked else "N/A"
+        without_percent = f"{100 - stats['rate']:.1f}%" if checked else "N/A"
+        output.append(f"| 总文献数 | {total:,} | {'100%' if total else 'N/A'} |")
+        output.append(f"| 检查文献数 | {checked:,} | {checked_percent} |")
+        if unchecked := stats.get("unchecked", 0):
+            output.append(f"| 未能检查 | {unchecked:,} | 不计入已检查分母 |")
+        output.append(f"| 有PMCID（开放获取） | {stats['with_pmcid']:,} | {with_percent} |")
+        output.append(f"| 无PMCID | {stats['without_pmcid']:,} | {without_percent} |")
         output.append("")
         output.append("### 处理效率")
         output.append(f"- 耗时: {stats['elapsed_seconds']:.1f} 秒")
@@ -93,7 +99,7 @@ class StatsFormatter:
         output.append("")
 
         # 推算总数
-        if stats["total"] > stats["checked"]:
+        if 0 < stats["checked"] < stats["total"]:
             est_rate = stats["rate"] / 100
             est_pmcid = int(stats["total"] * est_rate)
             output.append("### 总数预估")
@@ -158,4 +164,4 @@ class StatsFormatter:
         with open(filename, "w", encoding="utf-8") as f:
             f.write(content)
 
-        print(f"\n📄 报告已保存到: {filename}")
+        print(f"\n📄 报告已保存到: {filename}", file=sys.stderr)

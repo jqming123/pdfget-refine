@@ -4,8 +4,8 @@
 import hashlib
 import json
 import random
-import re
 import time
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -63,6 +63,8 @@ class PMCIDCounter:
             self.fetcher = PaperFetcher(
                 default_source=source,
                 cache_dir=str(self.cache_dir),
+                email=self.email,
+                api_key=self.api_key,
             )
 
         # 设置请求头
@@ -82,7 +84,7 @@ class PMCIDCounter:
             total_batches: 总批次数
 
         Returns:
-            (有PMCID的文献数, 总文献数)
+            (有PMCID的文献数, 已成功检查的文献数)
         """
         fetch_url = f"{self.ncbi_base_url}efetch.fcgi"
 
@@ -113,26 +115,46 @@ class PMCIDCounter:
         try:
             xml = _fetch()
 
-            # 按 PubmedArticle 分割
-            article_pattern = r"<PubmedArticle>(.*?)</PubmedArticle>"
-            articles = re.findall(article_pattern, xml, re.DOTALL)
+            root = ET.fromstring(xml)
+            requested_pmids = set(batch_pmids)
+            checked_pmids: set[str] = set()
+            pmc_pmids: set[str] = set()
+            for article in root:
+                if article.tag == "PubmedArticle":
+                    pmid = article.findtext("MedlineCitation/PMID", "").strip()
+                    article_ids = article.findall("PubmedData/ArticleIdList/ArticleId")
+                elif article.tag == "PubmedBookArticle":
+                    pmid = article.findtext("BookDocument/PMID", "").strip()
+                    article_ids = article.findall(
+                        "PubmedBookData/ArticleIdList/ArticleId"
+                    )
+                else:
+                    continue
 
-            # 统计这批中有多少文章有PMCID
-            batch_with_pmcid = sum(
-                1 for article in articles if '<ArticleId IdType="pmc">' in article
-            )
+                if pmid not in requested_pmids:
+                    continue
+                pmc_ids = [
+                    (article_id.text or "").strip()
+                    for article_id in article_ids
+                    if article_id.get("IdType") == "pmc"
+                ]
+                if any(pmc_ids):
+                    pmc_pmids.add(pmid)
+                    checked_pmids.add(pmid)
+                elif not pmc_ids:
+                    checked_pmids.add(pmid)
 
             self.logger.debug(
-                f"批次 {batch_num:2d}/{total_batches} - 有PMCID: {batch_with_pmcid:3d}/{len(articles):3d}"
+                f"批次 {batch_num:2d}/{total_batches} - 有PMCID: {len(pmc_pmids):3d}/{len(checked_pmids):3d}"
             )
 
-            return batch_with_pmcid, len(articles)
+            return len(pmc_pmids), len(checked_pmids)
 
         except Exception as e:
             self.logger.warning(
                 f"批次 {batch_num:2d}/{total_batches} 重试后仍失败: {str(e)[:50]}..."
             )
-            return 0, len(batch_pmids)
+            return 0, 0
 
     def _get_cache_file(self, query: str, source: str = "pubmed") -> Path:
         """获取缓存文件路径"""
@@ -140,10 +162,10 @@ class PMCIDCounter:
         hash_key = hashlib.md5(content).hexdigest()
         return self.cache_dir / f"search_{hash_key}.json"
 
-    def _load_cache(self, query: str) -> list[dict] | None:
+    def _load_cache(self, query: str, source: str | None = None) -> list[dict] | None:
         """加载 PaperFetcher 的搜索缓存"""
         # 尝试多个可能的源
-        sources = ["pubmed", "europe_pmc"]
+        sources = [source] if source else ["pubmed", "europe_pmc"]
         for source in sources:
             cache_file = self._get_cache_file(query, source)
             if cache_file.exists():
@@ -162,8 +184,15 @@ class PMCIDCounter:
         """从缓存的文献列表生成统计信息"""
         total = len(papers)
         with_pmcid = sum(1 for p in papers if p.get("pmcid"))
-        without_pmcid = total - with_pmcid
-        rate = (with_pmcid / total) * 100 if total > 0 else 0
+        unchecked = sum(
+            1
+            for p in papers
+            if not p.get("pmcid")
+            and not p.get("pmcid_checked", p.get("source") == "europe_pmc")
+        )
+        checked = total - unchecked
+        without_pmcid = checked - with_pmcid
+        rate = (with_pmcid / checked) * 100 if checked else 0
 
         # 估算总文献数（如果有更多信息，可以使用）
         total_available = total  # 简化处理，实际可以从搜索API获取
@@ -171,7 +200,8 @@ class PMCIDCounter:
         return {
             "query": getattr(self, "_current_query", ""),
             "total": total_available,
-            "checked": total,
+            "checked": checked,
+            "unchecked": unchecked,
             "with_pmcid": with_pmcid,
             "without_pmcid": without_pmcid,
             "rate": rate,
@@ -216,16 +246,15 @@ class PMCIDCounter:
         self.logger.info(f"🔍 统计PMCID: {query} (数据源: {actual_source})")
         self._current_query = query
 
-        # 对于 Europe PMC，直接使用搜索结果中的 PMCID
-        if actual_source == "europe_pmc":
-            return self._count_pmcid_from_europe_pmc(query, limit)
+        if actual_source in ("europe_pmc", "both", "all", "arxiv"):
+            return self._count_from_search_sources(
+                query, limit, actual_source, use_cache
+            )
 
-        # 1. 首先检查缓存
         if use_cache:
-            cached_papers = self._load_cache(query)
-            if cached_papers:
-                self.logger.info("✅ 使用缓存数据生成统计")
-                return self._statistics_from_cache(cached_papers)
+            cached_papers = self._load_cache(query, source=actual_source)
+            if cached_papers and len(cached_papers) >= limit:
+                return self._statistics_from_cache(cached_papers[:limit])
 
         # 2. 如果没有缓存且不触发搜索，只做基本统计
         if not trigger_search:
@@ -235,15 +264,13 @@ class PMCIDCounter:
         # 3. 触发搜索以创建缓存
         self.logger.info("📥 无缓存，触发搜索以生成缓存...")
         try:
-            # 动态导入避免循环依赖
-            from .fetcher import PaperFetcher
-
-            fetcher = PaperFetcher(
-                cache_dir=str(self.cache_dir), default_source="pubmed"
+            papers = self.fetcher.search_papers(
+                query,
+                limit=limit,
+                source=actual_source,
+                use_cache=use_cache,
+                fetch_pmcid=True,
             )
-
-            # 搜索并缓存结果
-            papers = fetcher.search_papers(query, limit=limit, fetch_pmcid=True)
 
             if papers:
                 self.logger.info(f"✅ 搜索并缓存了 {len(papers)} 篇文献")
@@ -290,8 +317,9 @@ class PMCIDCounter:
         if not pmids:
             return {
                 "query": query,
-                "total": 0,
+                "total": total_available,
                 "checked": 0,
+                "unchecked": 0,
                 "with_pmcid": 0,
                 "without_pmcid": 0,
                 "rate": 0.0,
@@ -344,6 +372,7 @@ class PMCIDCounter:
             "query": query,
             "total": total_available,
             "checked": total_checked,
+            "unchecked": len(pmids) - total_checked,
             "with_pmcid": total_with_pmcid,
             "without_pmcid": total_checked - total_with_pmcid,
             "rate": rate,
@@ -352,42 +381,21 @@ class PMCIDCounter:
             "processing_speed": total_checked / elapsed if elapsed > 0 else 0,
         }
 
-    def _count_pmcid_from_europe_pmc(self, query: str, limit: int) -> dict:
-        """从 Europe PMC 搜索结果统计 PMCID"""
+    def _count_from_search_sources(
+        self, query: str, limit: int, source: str, use_cache: bool
+    ) -> dict:
+        """Count PMCID status in the selected search results, not a PubMed substitute."""
         start_time = time.time()
-
-        # 直接使用 fetcher 搜索（已经包含 PMCID）
         papers = self.fetcher.search_papers(
             query,
             limit=limit,
-            source="europe_pmc",
-            use_cache=True,
-            fetch_pmcid=False,  # 不需要额外获取 PMCID
+            source=source,
+            use_cache=use_cache,
+            fetch_pmcid=source in ("both", "all"),
         )
-
-        # 统计 PMCID
-        with_pmcid = sum(1 for p in papers if p.get("pmcid"))
-        without_pmcid = len(papers) - with_pmcid
-
+        stats = self._statistics_from_cache(papers)
         elapsed = time.time() - start_time
-
-        self.logger.info("📊 Europe PMC 统计完成:")
-        self.logger.info(f"   获取文献: {len(papers)} 篇")
-        self.logger.info(f"   有PMCID: {with_pmcid} 篇")
-        self.logger.info(f"   无PMCID: {without_pmcid} 篇")
-        pmcid_rate = (with_pmcid / len(papers) * 100) if papers else 0
-        self.logger.info(f"   PMCID率: {pmcid_rate:.1f}%")
-        self.logger.info(f"   耗时: {elapsed:.1f} 秒")
-
-        # 返回统计信息
-        return {
-            "query": query,
-            "total": len(papers),  # Europe PMC 不返回总数，只返回实际获取的数量
-            "checked": len(papers),
-            "with_pmcid": with_pmcid,
-            "without_pmcid": without_pmcid,
-            "rate": (with_pmcid / len(papers) * 100) if papers else 0,
-            "estimated_size_mb": with_pmcid * AVG_PDF_SIZE_MB,
-            "elapsed_seconds": elapsed,
-            "processing_speed": len(papers) / elapsed if elapsed > 0 else 0,
-        }
+        stats.pop("from_cache", None)
+        stats["elapsed_seconds"] = elapsed
+        stats["processing_speed"] = stats["checked"] / elapsed if elapsed else 0.0
+        return stats

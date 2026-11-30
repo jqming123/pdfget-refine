@@ -54,6 +54,7 @@ pdfget -m "PMC123456,10.1038/xxxx,2301.12345" -d
 - `-S arxiv` 是搜索模式，不走 PMCID 统计逻辑
 - arXiv 结果通常会直接带 `pdf_url`，因此可以立即下载
 - 当前 `-S both` 仍表示 PubMed + Europe PMC，不包含 arXiv
+- `-S both/all` 会合并各来源并按 PMID 去重，最终至多返回 `-l` 条；不带 `-d` 时也按所选来源统计。
 - 如果需要同时搜索 PubMed、Europe PMC 和 arXiv，请使用 `-S all`
 
 ## 结构化输出
@@ -353,6 +354,7 @@ pdfget -s "machine learning" -l 500 -e your-email@example.com -k your-api-key
   "query": "关键词",
   "total": 5000,
   "checked": 200,
+  "unchecked": 5,
   "with_pmcid": 90,
   "without_pmcid": 110,
   "rate": 45.0,
@@ -364,10 +366,11 @@ pdfget -s "machine learning" -l 500 -e your-email@example.com -k your-api-key
 **字段说明**：
 - `query`: 搜索的关键词
 - `total`: 数据库中匹配的文献总数
-- `checked`: 实际检查的文献数量（由 `-l` 参数决定）
-- `with_pmcid`: 有PMCID的文献数量
-- `without_pmcid`: 无PMCID的文献数量
-- `rate`: 有PMCID的文献百分比
+- `checked`: 已确认 PMCID 状态的文献数
+- `unchecked`: 已选入本次统计、但未能确认 PMCID 状态的文献数。不包括因 `-l` 限制而未选入的结果
+- `with_pmcid`: 确认有 PMCID 的文献数
+- `without_pmcid`: 确认无 PMCID 的文献数
+- `rate`: 在已检查文献中有 PMCID 的百分比（`with_pmcid / checked`）；`unchecked` 不计入分母
 - `elapsed_seconds`: 统计耗时
 - `processing_speed`: 处理速度（篇/秒）
 

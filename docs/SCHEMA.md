@@ -91,7 +91,8 @@
 当下载模式使用 `--format json` 时：
 
 - stdout 会输出 `download_result.v1`
-- `download_results.json` 会保存同一 payload 结构
+- `download_results.json` 会保存同一 payload 结构，即使本次下载全部失败或没有可下载结果
+- 没有成功下载时，CLI 在输出该结果后以状态码 `1` 退出；部分成功仍以 `0` 退出
 
 单条下载结果常见字段：
 
@@ -103,6 +104,13 @@
 | `pmcid` | string | 关联 PMCID |
 | `doi` | string | 关联 DOI |
 | `arxiv_id` | string | 关联 arXiv ID |
+| `input_identifier` | string | 统一输入中原始标识符文本（去掉首尾空白） |
+| `input_index` | number | 统一输入中逗号分隔项或 CSV/TSV 数据记录的 1-based 原始位置（不含表头） |
+| `input_row` | number | CSV/TSV 输入中该记录起始行的 1-based 物理行号（含表头） |
+
+统一输入保留非空标识符的顺序和重复项。空项跳过，后续位置不重新编号。
+`-l` 在转换和下载前限制前 N 个非空标识符；无效标识符、标识符转换失败或下载失败均保留对应结果。
+手动用 `-c` 指定的列不存在时直接报错，不回退到首列。
 
 ## 兼容性约定
 

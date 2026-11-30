@@ -60,7 +60,6 @@ def build_parser() -> argparse.ArgumentParser:
     pdfget -m PMC10079098 -d -aws
     pdfget -m PMC10079098 -d --europe-pmc
         """,
-
     )
 
     group = parser.add_mutually_exclusive_group(required=True)
@@ -76,7 +75,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("-o", default=DEFAULT_OUTPUT_DIR, help="输出目录")
     parser.add_argument(
-        "-l", type=int, default=DEFAULT_SEARCH_LIMIT, help="要处理的文献数量（默认: {DEFAULT_SEARCH_LIMIT}）"
+        "-l",
+        type=int,
+        default=DEFAULT_SEARCH_LIMIT,
+        help="要处理的文献数量（默认: {DEFAULT_SEARCH_LIMIT}）",
     )
     parser.add_argument("-d", action="store_true", help="下载 PDF")
     parser.add_argument("-t", type=int, default=3, help="并发线程数（默认 3）")
@@ -116,9 +118,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def log_download_stats(logger, results: list[dict]) -> dict:
     """Log download statistics and return the summary."""
-    success_count = sum(1 for r in results if r.get("success"))
-    pdf_count = sum(1 for r in results if r.get("path"))
-    html_count = sum(1 for r in results if r.get("full_text_url"))
+    successes = [r for r in results if r.get("success")]
+    success_count = len(successes)
+    pdf_count = sum(1 for r in successes if r.get("path"))
+    html_count = sum(1 for r in successes if r.get("full_text_url"))
 
     logger.info("\n下载统计:")
     logger.info(f"   总计: {len(results)}")
@@ -253,7 +256,11 @@ def emit_search_results(
 ) -> Path:
     """Render search results for humans and save a schema-first payload."""
     if output_format == "json" and stream_output:
-        print(json.dumps(build_search_payload(query, papers), ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                build_search_payload(query, papers), ensure_ascii=False, indent=2
+            )
+        )
     else:
         display_search_results(logger, papers)
 
@@ -282,14 +289,41 @@ def emit_download_results(
     return download_results_file
 
 
+def finish_download(
+    logger,
+    results: list[dict],
+    output_dir: str,
+    output_format: str | None,
+    *,
+    source: str,
+    input_value: str | None = None,
+) -> None:
+    """Always replace the download report before signalling a failed batch."""
+    stats = log_download_stats(logger, results)
+    emit_download_results(
+        logger,
+        results,
+        output_dir,
+        output_format,
+        source=source,
+        input_value=input_value,
+    )
+    if stats["success_count"] == 0:
+        logger.error("未成功下载任何文献")
+        raise SystemExit(1)
+
+
 def print_pmcid_stats(stats: dict) -> None:
     """Print PMCID statistics in console mode."""
     print("\nPMCID统计结果:")
     print(f"   查询: {stats['query']}")
     print(f"   总文献数: {stats['total']:,} 篇")
     print(f"   检查了: {stats['checked']:,} 篇 (由 -l 参数指定)")
-    print(f"   其中有 PMCID: {stats['with_pmcid']:,} 篇 ({stats['rate']:.1f}%)")
+    rate = f"{stats['rate']:.1f}%" if stats["checked"] else "N/A"
+    print(f"   其中有 PMCID: {stats['with_pmcid']:,} 篇 ({rate})")
     print(f"   无 PMCID: {stats['without_pmcid']:,} 篇")
+    if unchecked := stats.get("unchecked", 0):
+        print(f"   未能检查: {unchecked:,} 篇")
     print(f"   耗时: {stats['elapsed_seconds']:.1f} 秒")
     if stats["elapsed_seconds"] > 0:
         speed = stats["checked"] / stats["elapsed_seconds"]
@@ -305,7 +339,7 @@ def print_pmcid_stats(stats: dict) -> None:
         print(f"   估算大小: {size_mb:.1f} MB ({size_gb:.2f} GB)")
 
     if stats["checked"] < stats["total"]:
-        print(f"\n说明: 仅检查了前 {stats['checked']:,} 篇文献的 PMCID 状态")
+        print(f"\n说明: 已确定 {stats['checked']:,} 篇文献的 PMCID 状态")
 
 
 def main() -> None:
@@ -320,6 +354,8 @@ def main() -> None:
     fetcher = PaperFetcher(
         output_dir=args.o,
         default_source=args.S,
+        email=args.e or NCBI_EMAIL,
+        api_key=args.k or NCBI_API_KEY,
         pmc_source=args.pmc_source,
     )
 
@@ -336,43 +372,40 @@ def main() -> None:
                     args.s, limit=args.l, source=args.S, fetch_pmcid=fetch_pmcid
                 )
 
-                if not papers:
+                if papers:
+                    emit_search_results(
+                        logger,
+                        args.s,
+                        papers,
+                        args.o,
+                        args.format,
+                        stream_output=args.format != "json",
+                    )
+                else:
                     logger.error("未找到匹配的文献")
-                    raise SystemExit(1)
 
-                emit_search_results(
-                    logger,
-                    args.s,
-                    papers,
-                    args.o,
-                    args.format,
-                    stream_output=args.format != "json",
+                downloadable_papers = [
+                    paper for paper in papers if is_downloadable(paper)
+                ]
+                logger.info(
+                    f"\n开始下载 PDF，找到 {len(downloadable_papers)} 篇可下载文献"
                 )
 
-                downloadable_papers = [paper for paper in papers if is_downloadable(paper)]
-                logger.info(f"\n开始下载 PDF，找到 {len(downloadable_papers)} 篇可下载文献")
-
+                results = []
                 if downloadable_papers:
                     download_manager = UnifiedDownloadManager(
                         fetcher=fetcher,
                         max_workers=args.t,
                         base_delay=(
-                            args.delay if args.delay is not None else DOWNLOAD_BASE_DELAY
+                            args.delay
+                            if args.delay is not None
+                            else DOWNLOAD_BASE_DELAY
                         ),
                     )
                     results = download_manager.download_batch(
                         downloadable_papers, timeout=TIMEOUT
                     )
-                    stats = log_download_stats(logger, results)
-
-                    if stats["success_count"] > 0:
-                        emit_download_results(
-                            logger,
-                            results,
-                            args.o,
-                            args.format,
-                            source="search",
-                        )
+                finish_download(logger, results, args.o, args.format, source="search")
             else:
                 if args.S == "arxiv":
                     papers = fetcher.search_papers(args.s, limit=args.l, source=args.S)
@@ -383,9 +416,12 @@ def main() -> None:
                     emit_search_results(logger, args.s, papers, args.o, args.format)
                     return
 
-                email = args.e or NCBI_EMAIL
-                api_key = args.k or NCBI_API_KEY
-                counter = PMCIDCounter(email=email, api_key=api_key, source=args.S)
+                counter = PMCIDCounter(
+                    email=fetcher.email,
+                    api_key=fetcher.api_key,
+                    source=args.S,
+                    fetcher=fetcher,
+                )
                 stats = counter.count_pmcid(args.s, limit=args.l)
 
                 if args.format and args.format != "console":
@@ -408,17 +444,14 @@ def main() -> None:
                 base_delay=args.delay,
             )
 
-            stats = log_download_stats(logger, results)
-
-            if stats["success_count"] > 0:
-                emit_download_results(
-                    logger,
-                    results,
-                    args.o,
-                    args.format,
-                    source="unified_input",
-                    input_value=args.m,
-                )
+            finish_download(
+                logger,
+                results,
+                args.o,
+                args.format,
+                source="unified_input",
+                input_value=args.m,
+            )
         else:
             logger.error("请指定 -s 或 -m 参数")
             raise SystemExit(1)

@@ -14,6 +14,7 @@ from .config import PMCDownloadSource
 from .logger import get_logger
 from .paper_schema import normalize_paper_record
 from .retry import retry_with_backoff
+from .utils.identifier_utils import IdentifierUtils
 
 
 class PDFDownloader:
@@ -125,12 +126,12 @@ class PDFDownloader:
         Returns:
             下载结果字典
         """
+        response = None
         try:
             self.logger.debug(f"尝试下载 PDF: {url}")
 
             # 使用重试机制下载
             response = self._download_with_retry(url)
-            response.raise_for_status()
 
             # 检查内容类型
             content_type = response.headers.get("content-type", "").lower()
@@ -161,6 +162,9 @@ class PDFDownloader:
             return {"success": False, "error": f"下载失败: {str(e)}"}
         except Exception as e:
             return {"success": False, "error": f"未知错误: {str(e)}"}
+        finally:
+            if response is not None:
+                response.close()
 
     def download_pdf(self, pmcid: str, doi: str) -> dict[str, Any]:
         """
@@ -204,7 +208,6 @@ class PDFDownloader:
                 self.logger.error(error)
                 return {"success": False, "error": error}
             self.logger.info("PMC OA AWS 失败，回退到 Europe PMC")
-
 
         # 尝试其他下载源
         for i, url_template in enumerate(self.pdf_sources):
@@ -395,19 +398,26 @@ class PDFDownloader:
         download_retry = retry_with_backoff()
 
         @download_retry
-        def _fetch():
-            return self.session.get(url, timeout=30, stream=True)
+        def _fetch() -> requests.Response:
+            response = self.session.get(url, timeout=30, stream=True)
+            try:
+                response.raise_for_status()
+            except requests.HTTPError:
+                response.close()
+                raise
+            return response
 
         return _fetch()
 
     def download_arxiv_pdf(self, arxiv_id: str) -> dict[str, Any]:
         """Download a PDF directly from arXiv."""
-        normalized_arxiv_id = arxiv_id.strip()
-        if normalized_arxiv_id.lower().startswith("arxiv:"):
-            normalized_arxiv_id = normalized_arxiv_id[6:].strip()
+        normalized_arxiv_id = IdentifierUtils.normalize_arxiv_id(arxiv_id)
+        if not normalized_arxiv_id:
+            return {"success": False, "error": "Invalid arXiv identifier"}
 
         url = f"https://arxiv.org/pdf/{normalized_arxiv_id}.pdf"
-        return self._try_download_from_url(url, normalized_arxiv_id, "")
+        filename_stem = normalized_arxiv_id.replace("/", "_")
+        return self._try_download_from_url(url, filename_stem, "")
 
     def download_paper(self, paper: dict[str, Any]) -> dict[str, Any]:
         """Download a paper using the normalized schema."""
@@ -422,5 +432,7 @@ class PDFDownloader:
         if arxiv_id:
             return self.download_arxiv_pdf(arxiv_id)
         if pdf_url:
-            return self._try_download_from_url(pdf_url, record.get("identifier") or record.get("title", "paper"), doi)
+            return self._try_download_from_url(
+                pdf_url, record.get("identifier") or record.get("title", "paper"), doi
+            )
         return {"success": False, "error": "No downloadable identifier found"}

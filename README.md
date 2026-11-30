@@ -25,8 +25,8 @@ PDFGet-refine 是一个面向科研场景的命令行工具，支持 PubMed、Eu
 ### 从源码安装
 
 ```bash
-git clone <your-repo-url>
-cd pdfget
+git clone https://github.com/jqming123/pdfget-refine.git
+cd pdfget-refine
 pip install -e .
 
 # 开发环境（推荐）
@@ -51,7 +51,7 @@ pdfget -m PMC10079098 -d -aws           # 只走 S3；失败不回退
 pdfget -m PMC10079098 -d --europe-pmc   # 只走 Europe PMC；失败不回退
 ```
 
-`-aws` 和 `--europe-pmc` 不能同时使用，且只控制 PMCID 的 PDF 下载，不改变 `-S` 的检索来源或 arXiv 下载。旧脚本如果需要自动回退，请移除 `-aws`。
+`-aws` 和 `--europe-pmc` 不能同时使用，且只控制 PMCID 的 PDF 下载，不改变 `-S` 的检索来源或 arXiv 下载。旧脚本如果需要自动回退，请移除 `-aws`。S3 下载先校验临时文件，再替换目标 PDF；下载中断或校验失败时会保留已有文件。
 
 ### 搜索和统计
 
@@ -59,15 +59,17 @@ pdfget -m PMC10079098 -d --europe-pmc   # 只走 Europe PMC；失败不回退
 # 搜索并显示 PMCID 统计
 pdfget -s "cancer immunotherapy" -l 100
 
-# 搜索 PubMed 中可下载的文献
+# 统计 PubMed 中收录于 PMC 的文献
 pdfget -s "machine learning AND pubmed pmc[sb]" -l 50
 
 # 搜索 arXiv
 pdfget -s "vision transformer" -S arxiv -l 20
 
-# 联合搜索三个数据源
+# 联合搜索三个数据源，并输出 PMCID 统计
 pdfget -s "large language model" -S all -l 30
 ```
+
+`both` 查询 PubMed 和 Europe PMC；`all` 再加上 arXiv。联合搜索按 PMID 去重，保留其他来源补齐的 PMCID 和摘要，合并后最多处理 `-l` 条。缓存覆盖不足时会重新搜索。统计里的 `unchecked` 表示未能确认 PMCID 状态的文献，不计入比例分母。
 
 ### 下载
 
@@ -82,10 +84,13 @@ pdfget -s "diffusion model" -S arxiv -l 10 -d
 pdfget -m "PMC5764346" -d
 pdfget -m "10.1186/s12916-020-01690-4" -d
 pdfget -m "2301.12345" -d
+pdfget -m "hep-th/9901001v1" -d        # 旧式 arXiv ID，保存为 hep-th_9901001v1.pdf
 
 # 批量下载混合标识符
 pdfget -m "PMC123456,38238491,10.1038/xxxx,2301.12345" -d -t 5
 ```
+
+DOI 回退查询必须核对 DOI，不会仅凭标题认定是同一篇。下载遇到 HTTP 429 等临时错误会退避重试。
 
 ### CSV / TSV 批量输入
 
@@ -100,15 +105,17 @@ pdfget -m identifiers.tsv -d
 pdfget -m data.csv -c PMCID -d
 ```
 
+`-l` 在转换前按原顺序选取前 N 个非空标识符，保留重复项和逐条失败结果。用 `-c` 指定的列不存在时会报错，不会改读第一列。
+
 ## 常用参数
 
 - `-s QUERY` 搜索文献
 - `-m INPUT` CSV / TSV 文件、单个标识符或逗号分隔列表
 - `-c COLUMN` CSV / TSV 列名，默认自动检测 `ID`、`PMCID`、`doi`、`pmid`、第一列
-- `-d` 下载 PDF；不加时默认输出统计结果
+- `-d` 下载搜索结果的 PDF；不加时，`-s` 默认输出 PMCID 统计（`-S arxiv` 输出搜索结果）。`-m` 不需要 `-d`
 - `-l NUM` 处理数量，默认 200
 - `-t NUM` 并发线程数，默认 3
-- `--delay SEC` 下载延迟，默认 1.0
+- `--delay SEC` 下载基础延迟，默认 1.0 秒，适用于搜索下载和直接输入
 - `-o DIR` 输出目录，默认 `pdfs`
 - `-v` 详细输出
 - `-S SOURCE` 数据源，支持 `pubmed`、`europe_pmc`、`arxiv`、`both`、`all`
@@ -122,10 +129,11 @@ pdfget -m data.csv -c PMCID -d
 
 ## 结构化输出
 
-当使用 `--format json` 时，搜索与下载结果会输出为结构化 JSON，适合脚本和自动化流程使用。
+当使用 `--format json` 时，标准输出可直接解析：
 
-- 搜索结果使用 `paper_record.v1`
-- 下载结果使用 `download_result.v1`
+- arXiv 搜索结果使用 `paper_record.v1`；其他不带 `-d` 的搜索输出 `statistics` 统计对象。
+- 下载结果使用 `download_result.v1`，同时写入输出目录的 `download_results.json`。批量输入结果保留原标识符和位置，CSV / TSV 还保留原文件行号。
+- 即使没有任何下载成功，也会写出结果报告，再以状态码 `1` 退出。部分成功仍返回 `0`，可检查报告中的逐条结果。
 
 示例：
 

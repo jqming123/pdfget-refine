@@ -1,4 +1,4 @@
-﻿"""
+"""
 Paper search module.
 
 Supports searching across multiple scholarly data sources.
@@ -9,13 +9,16 @@ from __future__ import annotations
 import re
 import time
 import xml.etree.ElementTree as ET
+from itertools import zip_longest
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
 from .base.ncbi_base import NCBIBaseModule
 from .config import DEFAULT_SOURCE, NCBI_API_KEY, NCBI_EMAIL
 from .paper_schema import PaperRecord, normalize_paper_record
+from .utils.identifier_utils import IdentifierUtils
 
 
 class PaperSearcher(NCBIBaseModule):
@@ -62,9 +65,7 @@ class PaperSearcher(NCBIBaseModule):
                 query = query.replace(f"year:{year}", f"FIRST_PDATE:{year}")
         return query
 
-    def _normalize_paper_data(
-        self, paper: dict[str, Any], source: str
-    ) -> PaperRecord:
+    def _normalize_paper_data(self, paper: dict[str, Any], source: str) -> PaperRecord:
         return normalize_paper_record(paper, source)
 
     def _search_pubmed_api(self, query: str, limit: int = 50) -> list[dict[str, Any]]:
@@ -167,7 +168,9 @@ class PaperSearcher(NCBIBaseModule):
             page_size = min(500, limit)
             total_fetched = 0
 
-            full_query = f"({query}) AND pmcid:*" if require_pmcid and query.strip() else query
+            full_query = (
+                f"({query}) AND pmcid:*" if require_pmcid and query.strip() else query
+            )
             if require_pmcid and not query.strip():
                 full_query = "pmcid:*"
 
@@ -258,12 +261,20 @@ class PaperSearcher(NCBIBaseModule):
 
             for entry in root.findall("atom:entry", namespace):
                 entry_id = entry.findtext("atom:id", default="", namespaces=namespace)
-                arxiv_id = entry_id.rsplit("/", 1)[-1] if entry_id else ""
+                entry_path = urlsplit(entry_id.strip()).path
+                arxiv_id = (
+                    IdentifierUtils.normalize_arxiv_id(entry_path.removeprefix("/abs/"))
+                    or ""
+                )
                 title = " ".join(
-                    entry.findtext("atom:title", default="", namespaces=namespace).split()
+                    entry.findtext(
+                        "atom:title", default="", namespaces=namespace
+                    ).split()
                 )
                 abstract = " ".join(
-                    entry.findtext("atom:summary", default="", namespaces=namespace).split()
+                    entry.findtext(
+                        "atom:summary", default="", namespaces=namespace
+                    ).split()
                 )
                 published = entry.findtext(
                     "atom:published", default="", namespaces=namespace
@@ -335,23 +346,35 @@ class PaperSearcher(NCBIBaseModule):
     def search_all_sources(
         self, query: str, limit: int = 50, include_arxiv: bool = False
     ) -> list[dict[str, Any]]:
-        all_papers = []
-        all_papers.extend(self.search_pubmed(query, limit))
-        all_papers.extend(self.search_europepmc(query, limit))
+        groups = [self.search_pubmed(query, limit), self.search_europepmc(query, limit)]
         if include_arxiv:
-            all_papers.extend(self.search_arxiv(query, limit))
+            groups.append(self.search_arxiv(query, limit))
 
-        seen_pmids: set[str] = set()
+        # Interleave source rankings so the result limit does not exclude sources.
+        # Merge all duplicates before slicing so later metadata is not lost.
+        by_pmid: dict[str, int] = {}
         unique_papers: list[dict[str, Any]] = []
-        for paper in all_papers:
-            pmid = paper.get("pmid", "")
-            if pmid:
-                if pmid not in seen_pmids:
-                    seen_pmids.add(pmid)
+        for rank in zip_longest(*groups):
+            for paper in rank:
+                if paper is None:
+                    continue
+                pmid = paper.get("pmid", "")
+                if pmid and pmid in by_pmid:
+                    index = by_pmid[pmid]
+                    original = unique_papers[index]
+                    combined = {
+                        **paper,
+                        **{key: value for key, value in original.items() if value},
+                    }
+                    combined.update(
+                        self._normalize_paper_data(combined, combined.get("source", ""))
+                    )
+                    unique_papers[index] = combined
+                else:
+                    if pmid:
+                        by_pmid[pmid] = len(unique_papers)
                     unique_papers.append(paper)
-            else:
-                unique_papers.append(paper)
-        return unique_papers
+        return unique_papers[:limit]
 
     def search_papers(
         self, query: str, limit: int = 50, source: str | None = None
