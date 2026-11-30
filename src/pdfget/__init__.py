@@ -2,7 +2,7 @@
 PDFGet - 智能文献搜索与批量下载工具
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __author__ = "gqy"
 __email__ = "qingyu_ge@foxmail.com"
 __maintainer__ = "jqming123"
